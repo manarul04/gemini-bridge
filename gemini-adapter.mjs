@@ -27,8 +27,10 @@ export const DEFAULT_CONFIG = {
   logsDir: "logs",
   navTimeoutMs: 60000,
   settleMs: 3500,
-  genTimeoutMs: 120000,
+  genTimeoutMs: 180000,
   loginWaitMs: 600000,
+  browserIdleMs: 180000,
+  temporaryChat: true,
 };
 
 // Prompt box, tried in order. Update here when Google changes the DOM.
@@ -44,6 +46,8 @@ const INPUT_SELECTORS = [
 const SEND_SELECTORS = [
   'button[aria-label*="Send" i]',
   'button[aria-label*="Kirim" i]',
+  'button[aria-label*="Submit" i]',
+  "button.send-button",
   "send-button button",
   'button[mattooltip*="Send" i]',
 ];
@@ -63,6 +67,16 @@ const OVERLAY_SELECTORS = [
 // Exact labels of a real sign-in call to action. Substring matching was too
 // loose: a conversation titled "... uang masuk ..." matched "Masuk".
 const SIGNIN_TEXTS = ["sign in", "masuk", "log in"];
+
+// Optional temporary chat button so image jobs do not clutter the sidebar.
+const TEMP_CHAT_SELECTORS = [
+  'button[aria-label*="Temporary chat" i]',
+  'a[aria-label*="Temporary chat" i]',
+  'button[aria-label*="Obrolan sementara" i]',
+  'button[aria-label*="Chat sementara" i]',
+  'button:has-text("Temporary chat")',
+  'button:has-text("Obrolan sementara")',
+];
 
 function pad(n) {
   return String(n).padStart(2, "0");
@@ -328,7 +342,14 @@ export class GeminiAdapter {
       waitUntil: "domcontentloaded",
       timeout: this.cfg.navTimeoutMs,
     });
-    await page.waitForTimeout(this.cfg.settleMs);
+    // Proceed as soon as the prompt box renders instead of sleeping the full settleMs.
+    await page
+      .waitForSelector(INPUT_SELECTORS.join(", "), {
+        timeout: this.cfg.settleMs,
+        state: "visible",
+      })
+      .catch(() => {});
+    await page.waitForTimeout(250);
   }
 
   async dismissOverlays(page) {
@@ -337,10 +358,23 @@ export class GeminiAdapter {
         const loc = page.locator(sel).first();
         if (await loc.isVisible().catch(() => false)) {
           await loc.click().catch(() => {});
-          await page.waitForTimeout(400);
+          await page.waitForTimeout(200);
         }
       }
     }
+  }
+
+  async enterTemporaryChat(page) {
+    if (!this.cfg.temporaryChat) return false;
+    for (const sel of TEMP_CHAT_SELECTORS) {
+      const btn = page.locator(sel).first();
+      if (await btn.isVisible().catch(() => false)) {
+        await btn.click().catch(() => {});
+        await page.waitForTimeout(350);
+        return true;
+      }
+    }
+    return false;
   }
 
   async findInput(page, timeoutMs = 20000) {
@@ -412,8 +446,27 @@ export class GeminiAdapter {
     );
   }
 
-  async waitForImage(page, beforeSrcs, timeoutMs) {
-    const deadline = Date.now() + timeoutMs;
+  async isGenerating(page) {
+    return page
+      .evaluate(() => {
+        const stopSel = [
+          'button[aria-label*="Stop" i]',
+          'button[aria-label*="Hentikan" i]',
+          'button[aria-label*="Batal" i]',
+          '[aria-busy="true"]',
+        ].join(", ");
+        return Array.from(document.querySelectorAll(stopSel)).some(
+          (e) => e.getClientRects().length > 0 && e.offsetParent !== null
+        );
+      })
+      .catch(() => false);
+  }
+
+  async waitForImage(page, beforeSrcs, timeoutMs, { beforeText = "" } = {}) {
+    const start = Date.now();
+    const deadline = start + timeoutMs;
+    let lastText = "";
+    let stableTicks = 0;
     while (Date.now() < deadline) {
       const imgs = await page.$$eval("img", (els) =>
         els.map((e) => ({
@@ -430,7 +483,26 @@ export class GeminiAdapter {
           i.h >= 200
       );
       if (fresh) return fresh;
-      await page.waitForTimeout(2000);
+
+      // Fail-fast: if Gemini finished replying with text only, don't wait the full timeout.
+      if (Date.now() - start >= 6000) {
+        const busy = await this.isGenerating(page);
+        if (!busy) {
+          const txt = await this.lastResponseText(page);
+          if (txt && txt !== beforeText) {
+            if (txt === lastText) stableTicks += 1;
+            else {
+              lastText = txt;
+              stableTicks = 1;
+            }
+            if (stableTicks >= 5) return { failedText: txt };
+          }
+        } else {
+          stableTicks = 0;
+        }
+      }
+
+      await page.waitForTimeout(500);
     }
     return null;
   }
@@ -540,6 +612,7 @@ export class GeminiAdapter {
       );
     }
     await this.dismissOverlays(page);
+    await this.enterTemporaryChat(page);
     const input = await this.findInput(page);
     if (!input) {
       await this.failShot(page, "no-input");
@@ -563,8 +636,9 @@ export class GeminiAdapter {
       await page.keyboard.type(full, { delay: 8 });
     }
     const before = await this.existingImageSrcs(page);
+    const beforeText = await this.lastResponseText(page);
     await page.keyboard.press("Enter");
-    await page.waitForTimeout(4000);
+    await page.waitForTimeout(700);
     // If Enter did not submit, try the send button.
     const editorText = await page
       .evaluate((sel) => {
@@ -577,13 +651,16 @@ export class GeminiAdapter {
         const btn = page.locator(sel).first();
         if (await btn.isVisible().catch(() => false)) {
           await btn.click().catch(() => {});
+          await page.waitForTimeout(300);
           break;
         }
       }
     }
-    const img = await this.waitForImage(page, before, this.cfg.genTimeoutMs);
-    if (!img) {
-      const txt = await this.lastResponseText(page);
+    const img = await this.waitForImage(page, before, this.cfg.genTimeoutMs, {
+      beforeText,
+    });
+    if (!img || img.failedText) {
+      const txt = (img && img.failedText) || (await this.lastResponseText(page));
       await this.failShot(page, "no-image");
       throw new Error(
         `NO_IMAGE: no generated image appeared in time. Last response said: ${txt || "(nothing)"}`

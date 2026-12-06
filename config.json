@@ -7,6 +7,8 @@
   "logsDir": "logs",
   "navTimeoutMs": 60000,
   "settleMs": 3500,
-  "genTimeoutMs": 120000,
-  "loginWaitMs": 1800000
+  "genTimeoutMs": 180000,
+  "loginWaitMs": 1800000,
+  "browserIdleMs": 180000,
+  "temporaryChat": true
 }

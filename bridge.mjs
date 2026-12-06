@@ -68,6 +68,37 @@ let lastError = null;
 // True while this process owns the HTTP port; a process without the port
 // delegates locked-browser jobs to the port owner instead of re-running.
 let httpBound = false;
+let idleTimer = null;
+
+function isDaemonMode() {
+  const c = process.argv[2];
+  return c === "mcp" || c === "serve";
+}
+
+function clearIdleClose() {
+  if (idleTimer) {
+    clearTimeout(idleTimer);
+    idleTimer = null;
+  }
+}
+
+function scheduleIdleClose() {
+  clearIdleClose();
+  const ms = Number(cfg.browserIdleMs) || 0;
+  if (!isDaemonMode() || ms <= 0) return;
+  idleTimer = setTimeout(() => {
+    idleTimer = null;
+    if (queue.depth > 0 || queue.current) {
+      scheduleIdleClose();
+      return;
+    }
+    if (adapter.context) {
+      log(`Closing idle browser after ${Math.round(ms / 1000)}s.`);
+      adapter.close().catch(() => {});
+    }
+  }, ms);
+  if (idleTimer.unref) idleTimer.unref();
+}
 
 function countImages() {
   try {
@@ -81,6 +112,7 @@ function countImages() {
 
 async function runGenerate(body) {
   const t0 = Date.now();
+  clearIdleClose();
   try {
     const file = await adapter.generate(body.prompt, {
       aspect: body.aspect,
@@ -110,12 +142,17 @@ async function runGenerate(body) {
     lastError = { message: msg, at: new Date().toISOString() };
     return { ok: false, error: msg, ms: Date.now() - t0 };
   } finally {
-    await adapter.close(); // release the profile for the next job or process
+    if (isDaemonMode() && Number(cfg.browserIdleMs) > 0) {
+      scheduleIdleClose();
+    } else {
+      await adapter.close(); // release the profile for the next job or process
+    }
   }
 }
 
 async function runLogin() {
   const t0 = Date.now();
+  clearIdleClose();
   try {
     const ok = await adapter.login();
     if (ok) lastError = null;
@@ -234,6 +271,7 @@ let shuttingDown = false;
 async function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
+  clearIdleClose();
   try {
     await adapter.close();
   } catch {
@@ -356,11 +394,16 @@ function startHttp(port) {
       }
       if (req.method === "GET" && u.pathname === "/probe") {
         const result = await queue.add(async () => {
-          const page = await adapter.ensurePage();
-          await adapter.gotoApp(page);
-          const state = await adapter.probeLogin(page);
-          if (state !== "in") await adapter.failShot(page, `probe-${state}`);
-          return { state, reason: adapter._probeReason };
+          clearIdleClose();
+          try {
+            const page = await adapter.ensurePage();
+            await adapter.gotoApp(page);
+            const state = await adapter.probeLogin(page);
+            if (state !== "in") await adapter.failShot(page, `probe-${state}`);
+            return { state, reason: adapter._probeReason };
+          } finally {
+            scheduleIdleClose();
+          }
         }, "probe");
         return send(200, result);
       }
