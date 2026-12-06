@@ -1,0 +1,13 @@
+{
+  "edgePath": "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
+  "url": "https://gemini.google.com/app",
+  "port": 8787,
+  "headless": true,
+  "profileDir": "profile",
+  "imagesDir": "images",
+  "logsDir": "logs",
+  "navTimeoutMs": 60000,
+  "settleMs": 3500,
+  "genTimeoutMs": 120000,
+  "loginWaitMs": 1800000
+}

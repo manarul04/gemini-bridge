@@ -1,0 +1,18 @@
+{
+  "name": "gemini-bridge",
+  "version": "0.1.0",
+  "description": "Local bridge: the Gemini chat account makes images, opened to OpenBot (MCP), other apps (HTTP API) and the terminal (CLI). No API key, one login.",
+  "type": "module",
+  "main": "bridge.mjs",
+  "scripts": {
+    "mcp": "node bridge.mjs mcp",
+    "serve": "node bridge.mjs serve",
+    "gen": "node bridge.mjs gen",
+    "login": "node bridge.mjs login",
+    "status": "node bridge.mjs status"
+  },
+  "license": "ISC",
+  "dependencies": {
+    "playwright-core": "^1.65.2"
+  }
+}
