@@ -1,3 +1,4 @@
+#!/usr/bin/env node
 // bridge.mjs — the local bridge between the Gemini chat account and OpenBot.
 //
 // One serial job queue, four doors into the same queue:
@@ -100,32 +101,38 @@ function scheduleIdleClose() {
   if (idleTimer.unref) idleTimer.unref();
 }
 
-function countImages() {
+function countMedia(dir, re) {
   try {
-    return fs
-      .readdirSync(adapter.cfg.imagesDir)
-      .filter((f) => /\.(png|jpe?g|webp)$/i.test(f)).length;
+    return fs.readdirSync(dir).filter((f) => re.test(f)).length;
   } catch {
     return 0;
   }
 }
 
-async function runGenerate(body) {
+async function runMediaJob(kind, body) {
   const t0 = Date.now();
   clearIdleClose();
+  const isVideo = kind === "video";
+  const endpoint = isVideo ? "/video" : "/generate";
   try {
-    const file = await adapter.generate(body.prompt, {
+    const opts = {
       aspect: body.aspect,
       filename: body.filename,
-    });
-    lastResult = { ok: true, path: file, ms: Date.now() - t0 };
+      images: body.images,
+      model: body.model,
+      keepSession: Boolean(body.keepSession),
+    };
+    const file = isVideo
+      ? await adapter.generateVideo(body.prompt, opts)
+      : await adapter.generate(body.prompt, opts);
+    lastResult = { ok: true, kind, path: file, ms: Date.now() - t0 };
     return lastResult;
   } catch (err) {
     const msg = String((err && err.message) || err);
     if (/PROFILE_LOCKED/.test(msg) && !httpBound) {
       // Another bridge process owns the browser profile; delegate over HTTP.
       try {
-        const res = await fetch(`http://127.0.0.1:${cfg.port}/generate`, {
+        const res = await fetch(`http://127.0.0.1:${cfg.port}${endpoint}`, {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify(body),
@@ -136,7 +143,7 @@ async function runGenerate(body) {
           return delegated;
         }
       } catch {
-        /* no service answered; fall through to the error */
+        /* no HTTP service answered; fall through with clearer message */
       }
     }
     lastError = { message: msg, at: new Date().toISOString() };
@@ -196,8 +203,10 @@ function health() {
     current: queue.current,
     lastResult,
     lastError,
-    images: countImages(),
+    images: countMedia(adapter.cfg.imagesDir, /\.(png|jpe?g|webp)$/i),
+    videos: countMedia(adapter.cfg.videosDir, /\.(mp4|webm|mov)$/i),
     imagesDir: adapter.cfg.imagesDir,
+    videosDir: adapter.cfg.videosDir,
   };
 }
 
@@ -222,7 +231,61 @@ const MCP_TOOLS = [
         },
         filename: {
           type: "string",
-          description: "Optional file name; saved inside images/.",
+          description: "Optional file name (saved inside images/) or absolute/relative path.",
+        },
+        images: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "Optional local image file path(s) to upload as reference/input when editing or revising a previous image.",
+        },
+        model: {
+          type: "string",
+          description:
+            "Optional Gemini model/mode name (e.g. 'Hydrogen', 'Neon', 'Carbon', 'Otomatis').",
+        },
+        keepSession: {
+          type: "boolean",
+          description:
+            "Keep the current Temporary Chat open instead of starting a new one, useful for chained edits.",
+        },
+      },
+      required: ["prompt"],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: "generate_video",
+    description:
+      "Create one video (Veo) with the user's Gemini chat account (gemini.google.com, no API key). Runs through a serial queue and returns the saved .mp4 path. Usually 1-4 minutes.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        prompt: {
+          type: "string",
+          description: "What the video shows, motion, camera, and mood.",
+        },
+        aspect: {
+          type: "string",
+          description: "Optional aspect hint, e.g. 16:9 or 9:16.",
+        },
+        filename: {
+          type: "string",
+          description: "Optional file name (saved inside videos/) or absolute/relative path.",
+        },
+        images: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional local reference image(s) for image-to-video.",
+        },
+        model: {
+          type: "string",
+          description: "Optional Gemini model/mode name.",
+        },
+        keepSession: {
+          type: "boolean",
+          description:
+            "Keep the current normal chat open for follow-up edits (video never uses Temporary Chat so progress stays in Gemini history).",
         },
       },
       required: ["prompt"],
@@ -244,11 +307,12 @@ const MCP_TOOLS = [
 ];
 
 async function callTool(name, args = {}) {
-  if (name === "generate_image") {
+  if (name === "generate_image" || name === "generate_video") {
     if (!args.prompt) return { text: "ERROR: prompt is required.", isError: true };
+    const kind = name === "generate_video" ? "video" : "image";
     const res = await queue.add(
-      () => runGenerate(args),
-      `generate: ${String(args.prompt).slice(0, 60)}`
+      () => runMediaJob(kind, args),
+      `${kind}: ${String(args.prompt).slice(0, 60)}`
     );
     return res.ok
       ? {
@@ -387,7 +451,8 @@ function startHttp(port) {
           endpoints: [
             "GET /health",
             "GET /probe",
-            "POST /generate {prompt, aspect?, filename?}",
+            "POST /generate {prompt, aspect?, filename?, images?, model?, keepSession?}",
+            "POST /video {prompt, aspect?, filename?, images?, model?, keepSession?}",
             "POST /login",
           ],
         });
@@ -407,12 +472,13 @@ function startHttp(port) {
         }, "probe");
         return send(200, result);
       }
-      if (req.method === "POST" && u.pathname === "/generate") {
+      if (req.method === "POST" && (u.pathname === "/generate" || u.pathname === "/video")) {
         const body = await readJson(req);
         if (!body.prompt) return send(400, { ok: false, error: "prompt required" });
+        const kind = u.pathname === "/video" ? "video" : "image";
         const result = await queue.add(
-          () => runGenerate(body),
-          `generate: ${String(body.prompt).slice(0, 60)}`
+          () => runMediaJob(kind, body),
+          `${kind}: ${String(body.prompt).slice(0, 60)}`
         );
         return send(result.ok ? 200 : 500, result);
       }
@@ -457,14 +523,25 @@ async function serviceAlive(timeoutMs = 900) {
 }
 
 function parseFlags(rest) {
-  const flags = {};
+  const flags = { ref: [] };
   const positional = [];
   for (let i = 0; i < rest.length; i++) {
     const a = rest[i];
     if (a.startsWith("--")) {
       const key = a.slice(2);
       if (key === "no-http") flags.noHttp = true;
-      else if (i + 1 < rest.length && !rest[i + 1].startsWith("--")) {
+      else if (key === "keep-session") flags.keepSession = true;
+      else if (key === "ref" || key === "image" || key === "images") {
+        if (i + 1 < rest.length && !rest[i + 1].startsWith("--")) {
+          flags.ref.push(
+            ...rest[i + 1]
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean)
+          );
+          i++;
+        }
+      } else if (i + 1 < rest.length && !rest[i + 1].startsWith("--")) {
         flags[key] = rest[i + 1];
         i++;
       } else flags[key] = true;
@@ -473,16 +550,20 @@ function parseFlags(rest) {
   return { flags, positional };
 }
 
-async function cmdGen(prompt, { aspect, out }) {
+async function cmdMedia(kind, prompt, { aspect, out, images, model, keepSession }) {
+  const isVideo = kind === "video";
   if (!prompt) {
-    console.error('usage: node bridge.mjs gen "prompt" [--aspect 16:9] [--out name.png]');
+    console.error(
+      `usage: node bridge.mjs ${isVideo ? "video" : "gen"} "prompt" [--aspect 16:9] [--out name.${isVideo ? "mp4" : "png"}] [--ref path.png] [--model Hydrogen] [--keep-session]`
+    );
     process.exit(2);
   }
+  const endpoint = isVideo ? "/video" : "/generate";
   const post = async () => {
-    const res = await fetch(`http://127.0.0.1:${cfg.port}/generate`, {
+    const res = await fetch(`http://127.0.0.1:${cfg.port}${endpoint}`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ prompt, aspect, filename: out }),
+      body: JSON.stringify({ prompt, aspect, filename: out, images, model, keepSession }),
     });
     const body = await res.json();
     if (body.ok) {
@@ -502,7 +583,9 @@ async function cmdGen(prompt, { aspect, out }) {
     const msg = String((err && err.message) || err);
     if (/PROFILE_LOCKED/.test(msg)) {
       if (!(await post())) {
-        console.error("ERROR: the profile is locked and no service answered.");
+        console.error(
+          "ERROR: profile locked by another bridge process (e.g. `mcp --no-http`) and no HTTP service answered."
+        );
         process.exit(1);
       }
       return;
@@ -510,7 +593,10 @@ async function cmdGen(prompt, { aspect, out }) {
     throw err;
   }
   try {
-    const file = await adapter.generate(prompt, { aspect, filename: out });
+    const opts = { aspect, filename: out, images, model, keepSession };
+    const file = isVideo
+      ? await adapter.generateVideo(prompt, opts)
+      : await adapter.generate(prompt, opts);
     console.log("Saved: " + file);
   } finally {
     await adapter.close();
@@ -557,8 +643,10 @@ async function cmdStatus() {
           browser: "probe",
           signed_in: state === "in",
           state,
-          images: countImages(),
+          images: countMedia(adapter.cfg.imagesDir, /\.(png|jpe?g|webp)$/i),
+          videos: countMedia(adapter.cfg.videosDir, /\.(mp4|webm|mov)$/i),
           imagesDir: adapter.cfg.imagesDir,
+          videosDir: adapter.cfg.videosDir,
         },
         null,
         2
@@ -569,16 +657,56 @@ async function cmdStatus() {
   }
 }
 
-function help() {
-  console.log(`gemini-bridge — the Gemini chat account makes images, opened to everyone.
+async function cmdDoctor() {
+  const os = await import("node:os");
+  const home = os.default.homedir();
+  const browser = (() => {
+    try {
+      return adapter.resolveBrowser();
+    } catch (e) {
+      return { error: String(e.message || e) };
+    }
+  })();
+  const httpUp = await serviceAlive();
+  const hasProfile = fs.existsSync(path.join(adapter.cfg.profileDir, "Default"));
+  const checks = {
+    node: process.version,
+    browser,
+    profileReady: hasProfile,
+    httpService: httpUp ? `http://127.0.0.1:${cfg.port}` : "stopped",
+    temporaryChat: Boolean(cfg.temporaryChat),
+    installations: {
+      opencodeConfig: fs.existsSync(path.join(home, ".config", "opencode", "opencode.json")),
+      opencodeImageSkill: fs.existsSync(path.join(home, ".config", "opencode", "skills", "gemini-image", "SKILL.md")),
+      opencodeVideoSkill: fs.existsSync(path.join(home, ".config", "opencode", "skills", "gemini-video", "SKILL.md")),
+      opencodeImageCommand: fs.existsSync(path.join(home, ".config", "opencode", "commands", "gemini-image.md")),
+      opencodeVideoCommand: fs.existsSync(path.join(home, ".config", "opencode", "commands", "gemini-video.md")),
+      claudeConfig: fs.existsSync(path.join(home, ".claude.json")),
+      claudeImageSkill: fs.existsSync(path.join(home, ".claude", "skills", "gemini-image", "SKILL.md")),
+      claudeVideoSkill: fs.existsSync(path.join(home, ".claude", "skills", "gemini-video", "SKILL.md")),
+      agentsImageSkill: fs.existsSync(path.join(home, ".agents", "skills", "gemini-image", "SKILL.md")),
+      agentsVideoSkill: fs.existsSync(path.join(home, ".agents", "skills", "gemini-video", "SKILL.md")),
+      openbotDir: fs.existsSync(path.join(home, "OpenBot", "Agents")),
+    },
+  };
+  console.log(JSON.stringify(checks, null, 2));
+}
 
-  node bridge.mjs gen "prompt" [--aspect 16:9] [--out name.png]   one image now
+function help() {
+  console.log(`gemini-bridge — the Gemini chat account makes images & videos, opened to everyone.
+
+  node bridge.mjs gen "prompt" [--aspect 16:9] [--out name.png] [--ref img.png] [--model Hydrogen] [--keep-session]
+  node bridge.mjs video "prompt" [--aspect 16:9] [--out name.mp4] [--ref img.png] [--model Hydrogen] [--keep-session]
   node bridge.mjs login                                           sign in to Google once
   node bridge.mjs status                                          bridge state
+  node bridge.mjs doctor                                          check browser, profile & CLI installs
   node bridge.mjs serve [--port 8787]                             HTTP API only
   node bridge.mjs mcp [--port 8787 | --no-http]                   MCP server (OpenBot) + HTTP API
+  node bridge.mjs install [--target opencode,claude | --all]      install MCP + skill to CLIs
+  node bridge.mjs uninstall [--target opencode,claude | --all]    remove MCP + skill from CLIs
 
 Images land in: ${adapter.cfg.imagesDir}
+Videos land in: ${adapter.cfg.videosDir}
 Login lives in: ${adapter.cfg.profileDir} (one Google sign-in, shared by every door)
 Config: config.json (browserPath/edgePath optional - empty follows the OS
 default browser, port, headless, timeouts). Env: BRIDGE_BROWSER_PATH.`);
@@ -593,21 +721,43 @@ const { flags, positional } = parseFlags(rest);
 
 try {
   if (cmd === "gen") {
-    await cmdGen(positional[0], { aspect: flags.aspect, out: flags.out });
+    await cmdMedia("image", positional[0], {
+      aspect: flags.aspect,
+      out: flags.out,
+      images: flags.ref,
+      model: flags.model,
+      keepSession: flags.keepSession,
+    });
+  } else if (cmd === "video") {
+    await cmdMedia("video", positional[0], {
+      aspect: flags.aspect,
+      out: flags.out,
+      images: flags.ref,
+      model: flags.model,
+      keepSession: flags.keepSession,
+    });
   } else if (cmd === "login") {
     await cmdLogin();
   } else if (cmd === "status") {
     await cmdStatus();
+  } else if (cmd === "doctor") {
+    await cmdDoctor();
   } else if (cmd === "mcp") {
     startMcpStdio();
     if (!flags.noHttp) {
       const port = Number(flags.port) || cfg.port;
       startHttp(port);
     }
-    log("MCP server on stdio (tools: generate_image, login, status).");
+    log("MCP server on stdio (tools: generate_image, generate_video, login, status).");
   } else if (cmd === "serve") {
     const port = Number(flags.port) || cfg.port;
     startHttp(port);
+  } else if (cmd === "install") {
+    const { runInstaller } = await import("./install.mjs");
+    await runInstaller(rest);
+  } else if (cmd === "uninstall") {
+    const { runInstaller } = await import("./install.mjs");
+    await runInstaller(["--uninstall", ...rest]);
   } else {
     help();
     if (cmd) process.exit(2);

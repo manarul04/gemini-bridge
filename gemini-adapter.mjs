@@ -24,10 +24,13 @@ export const DEFAULT_CONFIG = {
   viewport: { width: 1366, height: 900 },
   profileDir: "profile",
   imagesDir: "images",
+  videosDir: "videos",
   logsDir: "logs",
+  logMaxAgeDays: 7,
   navTimeoutMs: 60000,
   settleMs: 3500,
   genTimeoutMs: 180000,
+  videoTimeoutMs: 600000,
   loginWaitMs: 600000,
   browserIdleMs: 180000,
   temporaryChat: true,
@@ -69,12 +72,26 @@ const OVERLAY_SELECTORS = [
 const SIGNIN_TEXTS = ["sign in", "masuk", "log in"];
 
 // Optional temporary chat button so image jobs do not clutter the sidebar.
+const TEMP_CHAT_ACTIVE_SELECTORS = [
+  'button[aria-label*="Nonaktifkan percakapan sementara" i]',
+  'button[aria-label*="Turn off temporary chat" i]',
+  'button[aria-label*="Disable temporary chat" i]',
+  'button[aria-label*="Exit temporary chat" i]',
+  'button[aria-label*="Temporary chat" i][aria-pressed="true"]',
+  'button[aria-label*="Percakapan sementara" i][aria-pressed="true"]',
+];
+
 const TEMP_CHAT_SELECTORS = [
+  'button[aria-label*="Aktifkan percakapan sementara" i]',
+  'button[aria-label*="Turn on temporary chat" i]',
   'button[aria-label*="Temporary chat" i]',
   'a[aria-label*="Temporary chat" i]',
+  'button[aria-label*="Percakapan sementara" i]',
+  'a[aria-label*="Percakapan sementara" i]',
   'button[aria-label*="Obrolan sementara" i]',
   'button[aria-label*="Chat sementara" i]',
   'button:has-text("Temporary chat")',
+  'button:has-text("Percakapan sementara")',
   'button:has-text("Obrolan sementara")',
 ];
 
@@ -225,7 +242,7 @@ function detectBrowser() {
 export class GeminiAdapter {
   constructor(config = {}) {
     this.cfg = { ...DEFAULT_CONFIG, ...config };
-    for (const key of ["profileDir", "imagesDir", "logsDir"]) {
+    for (const key of ["profileDir", "imagesDir", "videosDir", "logsDir"]) {
       if (!path.isAbsolute(this.cfg[key])) {
         this.cfg[key] = path.join(ROOT, this.cfg[key]);
       }
@@ -235,6 +252,7 @@ export class GeminiAdapter {
     this.isHeadful = false;
     this._lastPrompt = "";
     this._probeReason = "";
+    this._inSession = false;
   }
 
   log(...args) {
@@ -265,7 +283,9 @@ export class GeminiAdapter {
     const wantHeadful = headful ?? !this.cfg.headless;
     fs.mkdirSync(this.cfg.profileDir, { recursive: true });
     fs.mkdirSync(this.cfg.imagesDir, { recursive: true });
+    fs.mkdirSync(this.cfg.videosDir, { recursive: true });
     fs.mkdirSync(this.cfg.logsDir, { recursive: true });
+    this.cleanupOldLogs();
     const browser = this.resolveBrowser();
     let context;
     try {
@@ -366,7 +386,25 @@ export class GeminiAdapter {
 
   async enterTemporaryChat(page) {
     if (!this.cfg.temporaryChat) return false;
+    for (const sel of TEMP_CHAT_ACTIVE_SELECTORS) {
+      const btn = page.locator(sel).first();
+      if (await btn.isVisible().catch(() => false)) {
+        return true;
+      }
+    }
     for (const sel of TEMP_CHAT_SELECTORS) {
+      const btn = page.locator(sel).first();
+      if (await btn.isVisible().catch(() => false)) {
+        await btn.click().catch(() => {});
+        await page.waitForTimeout(350);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async exitTemporaryChat(page) {
+    for (const sel of TEMP_CHAT_ACTIVE_SELECTORS) {
       const btn = page.locator(sel).first();
       if (await btn.isVisible().catch(() => false)) {
         await btn.click().catch(() => {});
@@ -582,11 +620,83 @@ export class GeminiAdapter {
         `EMPTY_IMAGE: could not read bytes for ${String(src).slice(0, 80)}.`
       );
     const dir = outDir || this.cfg.imagesDir;
-    fs.mkdirSync(dir, { recursive: true });
-    const wanted = filename || `${stamp()}_${slug(this._lastPrompt)}.${extFromBytes(buf)}`;
-    const out = path.join(dir, path.basename(wanted).replace(/[^\w.\-]+/g, "_"));
+    const out = this.resolveOutputPath(
+      dir,
+      filename,
+      `${stamp()}_${slug(this._lastPrompt)}.${extFromBytes(buf)}`
+    );
     fs.writeFileSync(out, buf);
     return out;
+  }
+
+  resolveOutputPath(defaultDir, filename, fallbackName) {
+    if (filename && (path.isAbsolute(filename) || /[\\/]/.test(filename))) {
+      const resolved = path.resolve(filename);
+      fs.mkdirSync(path.dirname(resolved), { recursive: true });
+      return resolved;
+    }
+    fs.mkdirSync(defaultDir, { recursive: true });
+    const name = filename || fallbackName;
+    return path.join(defaultDir, path.basename(name).replace(/[^\w.\-]+/g, "_"));
+  }
+
+  cleanupOldLogs() {
+    const days = Number(this.cfg.logMaxAgeDays);
+    if (!days || days <= 0) return;
+    const cutoff = Date.now() - days * 86400 * 1000;
+    try {
+      for (const name of fs.readdirSync(this.cfg.logsDir)) {
+        if (!/^fail-.*\.png$/i.test(name)) continue;
+        const full = path.join(this.cfg.logsDir, name);
+        const st = fs.statSync(full);
+        if (st.mtimeMs < cutoff) {
+          fs.rmSync(full, { force: true });
+        }
+      }
+    } catch {
+      /* cleanup is best-effort */
+    }
+  }
+
+  async selectModel(page, modelName) {
+    const target = String(modelName || "").trim();
+    if (!target) return false;
+    const btn = page
+      .locator(
+        '[data-test-id="bard-mode-menu-button"], button[aria-label*="pemilih mode" i], button[aria-label*="mode picker" i], button[aria-label*="model" i]'
+      )
+      .first();
+    if (!(await btn.isVisible().catch(() => false))) return false;
+    const current = ((await btn.innerText().catch(() => "")) || "").toLowerCase();
+    if (current.includes(target.toLowerCase())) return true;
+    await btn.click().catch(() => {});
+    await page.waitForTimeout(350);
+    const clicked = await page
+      .evaluate((needle) => {
+        const q = needle.toLowerCase();
+        const items = [
+          ...document.querySelectorAll(
+            '[role="menuitemradio"], [role="menuitem"], [role="option"], mat-option'
+          ),
+        ].filter((e) => e.offsetParent !== null);
+        const hit = items.find((e) =>
+          (e.innerText || "").toLowerCase().includes(q)
+        );
+        if (hit) {
+          hit.click();
+          return true;
+        }
+        return false;
+      }, target)
+      .catch(() => false);
+    if (!clicked) {
+      await page.keyboard.press("Escape").catch(() => {});
+      this.log(`model "${target}" not found in menu; keeping current`);
+      return false;
+    }
+    await page.waitForTimeout(350);
+    this.log(`model selected: ${target}`);
+    return true;
   }
 
   async failShot(page, tag) {
@@ -599,20 +709,134 @@ export class GeminiAdapter {
     }
   }
 
-  // The core: open Gemini, type the prompt, wait for the image, save it.
-  async generate(prompt, { aspect, filename, outDir } = {}) {
-    this._lastPrompt = prompt;
-    const page = await this.ensurePage();
-    await this.gotoApp(page);
-    const ok = await this.ensureLoggedIn(page);
-    if (!ok) {
-      await this.failShot(page, "need-login");
-      throw new Error(
-        "NEED_LOGIN: run `node bridge.mjs login` once; a window will open for the Google sign-in."
-      );
+  // Upload reference image(s) to Gemini's prompt box before submitting.
+  async attachImages(page, images) {
+    const list = (Array.isArray(images) ? images : [images])
+      .map((p) => String(p || "").trim())
+      .filter(Boolean);
+    if (list.length === 0) return;
+
+    const resolved = list.map((p) => path.resolve(p));
+    for (const p of resolved) {
+      if (!fs.existsSync(p)) {
+        throw new Error(`REF_NOT_FOUND: reference image does not exist: ${p}`);
+      }
     }
-    await this.dismissOverlays(page);
-    await this.enterTemporaryChat(page);
+
+    const waitPreview = async () => {
+      const deadline = Date.now() + 12000;
+      while (Date.now() < deadline) {
+        const hasPreview = await page
+          .evaluate(() => {
+            return Boolean(
+              document.querySelector(
+                'uploader-file-preview, .file-preview, [data-test-id*="image-preview" i], img[src^="blob:"][alt*="preview" i], .input-area img[src^="blob:"], .input-area-container img'
+              )
+            );
+          })
+          .catch(() => false);
+        if (hasPreview) return true;
+        await page.waitForTimeout(350);
+      }
+      return false;
+    };
+
+    // 1. Direct hidden <input type="file"> if already in DOM.
+    const fileInput = page.locator('input[type="file"]').first();
+    if ((await fileInput.count().catch(() => 0)) > 0) {
+      await fileInput.setInputFiles(resolved);
+      if (await waitPreview()) {
+        this.log("attached via input[type=file]", resolved.length);
+        return;
+      }
+    }
+
+    // 2. Click the "+" / upload button and catch filechooser (directly or via menu item).
+    const uploadBtnSelectors = [
+      'button[aria-label*="Upload" i]',
+      'button[aria-label*="Add files" i]',
+      'button[aria-label*="Add image" i]',
+      'button[aria-label*="Unggah" i]',
+      'button[aria-label*="Tambah file" i]',
+      'button[aria-label*="Open upload" i]',
+      'button.upload-card-button',
+      'uploader button',
+    ];
+    for (const sel of uploadBtnSelectors) {
+      const btn = page.locator(sel).first();
+      if (!(await btn.isVisible().catch(() => false))) continue;
+      const chooserPromise = page.waitForEvent("filechooser", { timeout: 2500 }).catch(() => null);
+      await btn.click().catch(() => {});
+      let chooser = await chooserPromise;
+      if (!chooser) {
+        const menuSelectors = [
+          '[role="menuitem"]:has-text("Upload")',
+          '[role="menuitem"]:has-text("Unggah")',
+          'button:has-text("Upload files")',
+          'button:has-text("Upload image")',
+          'button:has-text("Unggah file")',
+        ];
+        for (const ms of menuSelectors) {
+          const item = page.locator(ms).first();
+          if (await item.isVisible().catch(() => false)) {
+            const c2 = page.waitForEvent("filechooser", { timeout: 3000 }).catch(() => null);
+            await item.click().catch(() => {});
+            chooser = await c2;
+            if (chooser) break;
+          }
+        }
+      }
+      if (chooser) {
+        await chooser.setFiles(resolved);
+        await waitPreview();
+        this.log("attached via filechooser", resolved.length);
+        return;
+      }
+      // Some UIs inject input[type=file] only after clicking the upload button.
+      if ((await fileInput.count().catch(() => 0)) > 0) {
+        await fileInput.setInputFiles(resolved);
+        await waitPreview();
+        this.log("attached via post-click input[type=file]", resolved.length);
+        return;
+      }
+    }
+
+    throw new Error("UPLOAD_FAILED: could not find Gemini file upload control for reference image.");
+  }
+
+  async preparePromptPage(page, { model, keepSession, images, temporaryChat } = {}) {
+    const useTempChat =
+      temporaryChat !== undefined ? Boolean(temporaryChat) : Boolean(this.cfg.temporaryChat);
+    const canReuse =
+      Boolean(keepSession) &&
+      this._inSession &&
+      this._sessionTempChat === useTempChat &&
+      /gemini\.google\.com/i.test(page.url()) &&
+      (await this.findInput(page, 2500));
+
+    if (!canReuse) {
+      await this.gotoApp(page);
+      const ok = await this.ensureLoggedIn(page);
+      if (!ok) {
+        await this.failShot(page, "need-login");
+        throw new Error(
+          "NEED_LOGIN: run `node bridge.mjs login` once; a window will open for the Google sign-in."
+        );
+      }
+      await this.dismissOverlays(page);
+      if (useTempChat) {
+        await this.enterTemporaryChat(page);
+      } else {
+        await this.exitTemporaryChat(page);
+      }
+    }
+
+    this._inSession = Boolean(keepSession);
+    this._sessionTempChat = Boolean(keepSession) ? useTempChat : null;
+    if (model) await this.selectModel(page, model);
+    if (images && images.length > 0) {
+      await this.attachImages(page, images);
+    }
     const input = await this.findInput(page);
     if (!input) {
       await this.failShot(page, "no-input");
@@ -620,7 +844,10 @@ export class GeminiAdapter {
         "NO_INPUT: the Gemini page shows no prompt box (DOM changed?). Screenshot in logs/."
       );
     }
-    const full = aspect ? `${prompt} (aspect ratio ${aspect})` : prompt;
+    return input;
+  }
+
+  async submitPrompt(page, input, full) {
     await input.locator.click();
     await page.waitForTimeout(300);
     await page.keyboard.insertText(full);
@@ -635,8 +862,6 @@ export class GeminiAdapter {
     if (!typed.includes(full.slice(0, 20))) {
       await page.keyboard.type(full, { delay: 8 });
     }
-    const before = await this.existingImageSrcs(page);
-    const beforeText = await this.lastResponseText(page);
     await page.keyboard.press("Enter");
     await page.waitForTimeout(700);
     // If Enter did not submit, try the send button.
@@ -656,6 +881,96 @@ export class GeminiAdapter {
         }
       }
     }
+  }
+
+  async existingVideoSrcs(page) {
+    return page
+      .$$eval("video, video source", (els) =>
+        els.map((e) => e.currentSrc || e.src || "").filter(Boolean)
+      )
+      .catch(() => []);
+  }
+
+  async waitForVideo(page, beforeSrcs, timeoutMs, { beforeText = "" } = {}) {
+    const start = Date.now();
+    const deadline = start + timeoutMs;
+    let lastText = "";
+    let stableTicks = 0;
+
+    while (Date.now() < deadline) {
+      const vids = await this.existingVideoSrcs(page);
+      const fresh = vids.find((s) => !beforeSrcs.includes(s));
+      if (fresh) return { src: fresh };
+
+      if (Date.now() - start >= 8000) {
+        const busy = await this.isGenerating(page);
+        if (!busy) {
+          const txt = await this.lastResponseText(page);
+          if (txt && txt !== beforeText) {
+            if (txt === lastText) stableTicks += 1;
+            else {
+              lastText = txt;
+              stableTicks = 1;
+            }
+            if (stableTicks >= 6) return { failedText: txt };
+          }
+        } else {
+          stableTicks = 0;
+        }
+      }
+
+      await page.waitForTimeout(1000);
+    }
+    return null;
+  }
+
+  async saveVideo(page, src, { filename, outDir } = {}) {
+    this.log("video src:", String(src).slice(0, 140));
+    let buf = null;
+    try {
+      const dataB64 = await page.evaluate(async (url) => {
+        const res = await fetch(url, { credentials: "include" });
+        if (!res.ok) throw new Error("fetch " + res.status);
+        const arr = new Uint8Array(await res.arrayBuffer());
+        let bin = "";
+        const chunk = 0x8000;
+        for (let i = 0; i < arr.length; i += chunk) {
+          bin += String.fromCharCode.apply(null, arr.subarray(i, i + chunk));
+        }
+        return btoa(bin);
+      }, src);
+      buf = Buffer.from(dataB64, "base64");
+    } catch {
+      /* in-page fetch blocked; fall through */
+    }
+    if ((!buf || !buf.length) && /^https?:/i.test(src)) {
+      const res = await fetch(src).catch(() => null);
+      if (res && res.ok) buf = Buffer.from(await res.arrayBuffer());
+    }
+    if (!buf || !buf.length) {
+      throw new Error(
+        `EMPTY_VIDEO: could not read bytes for ${String(src).slice(0, 80)}.`
+      );
+    }
+    const dir = outDir || this.cfg.videosDir;
+    const out = this.resolveOutputPath(
+      dir,
+      filename,
+      `${stamp()}_${slug(this._lastPrompt)}.mp4`
+    );
+    fs.writeFileSync(out, buf);
+    return out;
+  }
+
+  // The core: open Gemini, type the prompt, wait for the image, save it.
+  async generate(prompt, { aspect, filename, outDir, images, model, keepSession } = {}) {
+    this._lastPrompt = prompt;
+    const page = await this.ensurePage();
+    const input = await this.preparePromptPage(page, { model, keepSession, images });
+    const full = aspect ? `${prompt} (aspect ratio ${aspect})` : prompt;
+    const before = await this.existingImageSrcs(page);
+    const beforeText = await this.lastResponseText(page);
+    await this.submitPrompt(page, input, full);
     const img = await this.waitForImage(page, before, this.cfg.genTimeoutMs, {
       beforeText,
     });
@@ -668,6 +983,40 @@ export class GeminiAdapter {
     }
     const out = await this.saveImage(page, img.src, { filename, outDir });
     this.log("saved", out);
+    return out;
+  }
+
+  // Generate a video (Veo) via Gemini web chat and save the .mp4.
+  // Never uses Temporary Chat so render progress and results remain in Gemini history.
+  async generateVideo(prompt, { aspect, filename, outDir, images, model, keepSession } = {}) {
+    this._lastPrompt = prompt;
+    const page = await this.ensurePage();
+    const input = await this.preparePromptPage(page, {
+      model,
+      keepSession,
+      images,
+      temporaryChat: false,
+    });
+    const startsWithVerb = /^\s*(create|generate|make|buat|buatin|bikinkan)\b.*\bvideo\b/i.test(
+      prompt
+    );
+    const withVerb = startsWithVerb ? prompt : `Generate a video: ${prompt}`;
+    const full = aspect ? `${withVerb} (aspect ratio ${aspect})` : withVerb;
+    const before = await this.existingVideoSrcs(page);
+    const beforeText = await this.lastResponseText(page);
+    await this.submitPrompt(page, input, full);
+    const vid = await this.waitForVideo(page, before, this.cfg.videoTimeoutMs, {
+      beforeText,
+    });
+    if (!vid || vid.failedText) {
+      const txt = (vid && vid.failedText) || (await this.lastResponseText(page));
+      await this.failShot(page, "no-video");
+      throw new Error(
+        `NO_VIDEO: no generated video appeared in time. Last response said: ${txt || "(nothing)"}`
+      );
+    }
+    const out = await this.saveVideo(page, vid.src, { filename, outDir });
+    this.log("saved video", out);
     return out;
   }
 
@@ -696,5 +1045,6 @@ export class GeminiAdapter {
     this.context = null;
     this.page = null;
     this.isHeadful = false;
+    this._inSession = false;
   }
 }

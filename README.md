@@ -5,7 +5,7 @@ Bridge lokal antara **akun Gemini chat** (`gemini.google.com`) dan **OpenBot / C
 - **Satu sesi login** tersimpan di `profile/` dan dipakai bersama oleh semua pintu (MCP, HTTP, CLI).
 - **Browser default OS**: otomatis mengikuti browser default Windows (Chrome / Edge / Brave — berbasis Chromium).
 - **Warm browser + idle timeout**: di mode `mcp` dan `serve`, browser tetap siap pakai agar request berikutnya lebih cepat, lalu otomatis ditutup setelah menganggur (`browserIdleMs`, default 3 menit).
-- **Temporary Chat** (`temporaryChat: true`): otomatis mencoba masuk ke *Temporary Chat* sebelum mengirim prompt agar sidebar Gemini tidak penuh.
+- **Temporary Chat untuk gambar** (`temporaryChat: true`): pembuatan gambar otomatis masuk ke *Temporary Chat* agar sidebar Gemini tidak penuh, sedangkan **video (`generate_video`) selalu memakai chat normal** supaya progres render tetap tersimpan di riwayat Gemini dan bisa dipantau langsung.
 - **Fail-fast**: jika Gemini menolak prompt atau hanya membalas teks tanpa gambar, job langsung berhenti dengan pesan balasannya tanpa menunggu timeout penuh.
 
 ---
@@ -47,8 +47,9 @@ Di OpenBot (Pengaturan MCP / via agent dengan `openbot.save_mcp_server`), daftar
 - **Enabled:** `true`
 
 Tool MCP yang otomatis tersedia:
-- `generate_image` (`prompt`, opsional `aspect` seperti `"1:1"`/`"16:9"`, opsional `filename`)
-- `status` (cek antrean, status browser, dan gambar terakhir)
+- `generate_image` (`prompt`, opsional `aspect`, `filename` termasuk path absolut/relatif, `images` untuk referensi edit, `model`, `keepSession`)
+- `generate_video` (`prompt`, opsional `aspect`, `filename`, `images` untuk *image-to-video*, `model`, `keepSession`)
+- `status` (cek antrean, status browser, jumlah gambar & video)
 - `login` (buka jendela login Google jika sesi kedaluwarsa / `NEED_LOGIN`)
 
 > **Catatan:** OpenBot otomatis menjalankan `bridge.mjs mcp` saat dibutuhkan (termasuk setelah restart PC) dan sekaligus membuka HTTP API lokal di port `8787`.
@@ -86,14 +87,38 @@ Daftar perintah lengkap:
 
 | Perintah | Fungsi |
 | --- | --- |
-| `node bridge.mjs gen "prompt" [--aspect 16:9] [--out nama.png]` | Buat satu gambar dari terminal |
+| `node bridge.mjs gen "prompt" [--aspect 16:9] [--out nama.png] [--ref img.png] [--model Hydrogen] [--keep-session]` | Buat/edit satu gambar dari terminal |
+| `node bridge.mjs video "prompt" [--aspect 16:9] [--out nama.mp4] [--ref img.png] [--model Hydrogen]` | Buat satu video (Veo) dari terminal |
 | `node bridge.mjs login` | Buka jendela browser untuk login Google sekali |
 | `node bridge.mjs status` | Cek status bridge & browser |
+| `node bridge.mjs doctor` | Diagnostik browser, profil login, dan status pasang CLI |
 | `node bridge.mjs serve [--port 8787]` | Jalankan HTTP API saja |
 | `node bridge.mjs mcp [--port 8787] [--no-http]` | Jalankan server MCP (stdio) + HTTP API |
 
-### B. Pasang sebagai MCP di OpenCode (`opencode.json`)
-Tambahkan ke file konfigurasi `opencode.json` (global `~/.config/opencode/opencode.json` atau per-proyek):
+### B. Pasang Otomatis ke OpenCode & Berbagai CLI via `npm`
+Dari folder `gemini-bridge`, jalankan satu perintah:
+
+```bash
+npm run install:cli
+```
+
+Perintah ini otomatis mendeteksi CLI yang terpasang di komputer Anda lalu memasang **MCP `gemini-bridge`** serta dua skill terpisah (**`gemini-image`** dan **`gemini-video`**):
+- **OpenCode** (`~/.config/opencode/opencode.json`, skill `gemini-image` & `gemini-video`, plus slash command **`/gemini-image`** dan **`/gemini-video`** di `~/.config/opencode/commands/`)
+- **Claude Code** (`~/.claude.json` + `~/.claude/skills/{gemini-image,gemini-video}/SKILL.md`)
+- **Codex CLI** (`~/.codex/config.toml` + `~/.agents/skills/{gemini-image,gemini-video}/SKILL.md`)
+- **Cursor** (`~/.cursor/mcp.json` + `~/.cursor/skills/{gemini-image,gemini-video}/SKILL.md`)
+- **Gemini CLI** (`~/.gemini/settings.json` + `~/.gemini/skills/{gemini-image,gemini-video}/SKILL.md`)
+- **Shared Agent Skills** (`~/.agents/skills/{gemini-image,gemini-video}/SKILL.md`) & **OpenBot Agents** (`~/OpenBot/Agents/*/.agents/skills/{gemini-image,gemini-video}/SKILL.md`)
+
+Opsi tambahan:
+```bash
+npm run install:cli -- --target opencode,claude   # target tertentu saja
+npm run install:cli -- --all                      # paksa pasang ke semua target
+npm run install:cli -- --dry-run                  # cek perubahan tanpa menulis file
+npm run uninstall:cli                             # lepas MCP + skill
+```
+
+Jika ingin konfigurasi manual di `opencode.json`:
 
 ```json
 {
@@ -107,12 +132,13 @@ Tambahkan ke file konfigurasi `opencode.json` (global `~/.config/opencode/openco
   }
 }
 ```
-*(Pakai `--no-http` bila OpenBot sudah memakai port `8787`, atau biarkan tanpa `--no-http` agar bisa berbagi antrean lewat HTTP.)*
+*(Pakai `--no-http` bila OpenBot sudah memakai port `8787`, atau tambah `--with-http` saat `npm run install:cli` agar berbagi antrean lewat HTTP.)*
 
 ### C. HTTP API (saat `serve` atau `mcp` aktif)
 - `GET /health` — status antrean, browser, dan gambar terakhir.
 - `GET /probe` — status login halaman Gemini (`in` / `signin` / `unknown`) + alasannya.
-- `POST /generate` `{ "prompt": "...", "aspect": "16:9", "filename": "..." }` — balasan `{ "ok": true, "path": "..." }`.
+- `POST /generate` `{ "prompt": "...", "aspect": "16:9", "filename": "...", "images": [...], "model": "...", "keepSession": false }` — balasan `{ "ok": true, "path": "..." }`.
+- `POST /video` `{ "prompt": "...", "aspect": "16:9", "filename": "...", "images": [...], "model": "...", "keepSession": false }` — balasan `{ "ok": true, "path": "..." }`.
 - `POST /login` — buka jendela login Google.
 
 ---
@@ -125,7 +151,7 @@ Tambahkan ke file konfigurasi `opencode.json` (global `~/.config/opencode/openco
 | `port` | `8787` | Port HTTP API lokal |
 | `headless` | `true` | Jalankan browser tanpa jendela |
 | `browserIdleMs` | `180000` | Tutup browser otomatis setelah idle (ms) pada mode `mcp`/`serve` |
-| `temporaryChat` | `true` | Coba aktifkan *Temporary Chat* sebelum kirim prompt |
+| `temporaryChat` | `true` | Coba aktifkan *Temporary Chat* untuk gambar (video selalu pakai chat normal) |
 | `navTimeoutMs` | `60000` | Timeout navigasi halaman (ms) |
 | `settleMs` | `3500` | Batas tunggu awal halaman siap (ms) |
 | `genTimeoutMs` | `180000` | Batas tunggu generasi gambar (ms) |

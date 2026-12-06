@@ -4,11 +4,15 @@
   "headless": true,
   "profileDir": "profile",
   "imagesDir": "images",
+  "videosDir": "videos",
   "logsDir": "logs",
+  "logMaxAgeDays": 7,
   "navTimeoutMs": 60000,
   "settleMs": 3500,
   "genTimeoutMs": 180000,
+  "videoTimeoutMs": 600000,
   "loginWaitMs": 1800000,
+  "note": "loginWaitMs dinaikkan 10->30 menit agar jendela login tidak cepat tutup",
   "browserIdleMs": 180000,
   "temporaryChat": true
 }
