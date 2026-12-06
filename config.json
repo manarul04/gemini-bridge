@@ -1,5 +1,4 @@
 {
-  "edgePath": "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
   "url": "https://gemini.google.com/app",
   "port": 8787,
   "headless": true,

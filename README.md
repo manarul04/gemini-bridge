@@ -3,7 +3,9 @@
 Bridge lokal antara **akun Gemini chat** dan **OpenBot**: bikin gambar dari
 jalur belakang (headless), tanpa API key, tanpa sentuh UI Gemini.
 
-Satu login Google di satu profil Edge (`profile/`), dipakai semua pintu.
+Satu login Google di satu profil browser (`profile/`), dipakai semua pintu.
+Browser: Chrome / Edge / Brave — mengikuti **browser default** sistem;
+Chromium-based saja (playwright-core tidak membawa Firefox/WebKit).
 Satu antrean kerja (job queue) supaya permintaan tidak bertabrakan.
 
 ## Pintu (semua menuju antrean yang sama)
@@ -42,8 +44,9 @@ tool `generate_image` otomatis tersedia untuk agen (mulai turn berikutnya).
 3. Double-click **`setup.bat`** — menjalankan `npm install`, lalu `login`
    (sekali, sesi tersimpan di `profile/`), lalu satu gambar tes.
    Manual: `npm install` lalu `node bridge.mjs login`.
-4. Kalau Edge tidak di jalur default: ubah `edgePath` di `config.json`
-   atau set environment `BRIDGE_EDGE_PATH`.
+4. Browser ikut **default Windows** (Chrome/Edge/Brave). Memaksa browser
+   tertentu: `browserPath`/`edgePath` di `config.json` atau env
+   `BRIDGE_BROWSER_PATH`.
 5. Pakai lewat OpenBot di PC itu: daftarkan MCP server `gemini-bridge`
    (command `node <folder>/bridge.mjs mcp`) dan pasang skill `gemini-image`.
 
@@ -57,9 +60,10 @@ dibuat sendiri saat pertama jalan.
 
 ## Konfigurasi
 
-`config.json`: `edgePath`, `url`, `port`, `headless`, `profileDir`,
+`config.json`: `browserPath`/`edgePath` (opsional — kosong = ikuti browser
+default; Chrome/Edge/Brave saja), `url`, `port`, `headless`, `profileDir`,
 `imagesDir`, `logsDir`, timeout navigasi/generate/login.
-Override environment: `BRIDGE_EDGE_PATH`, `BRIDGE_PORT`, `BRIDGE_HEADFUL=1`.
+Override environment: `BRIDGE_BROWSER_PATH`, `BRIDGE_PORT`, `BRIDGE_HEADFUL=1`.
 
 ## Batasan yang diketahui
 

@@ -25,6 +25,7 @@ function loadConfig() {
     /* defaults are fine */
   }
   const cfg = { ...DEFAULT_CONFIG, ...file };
+  if (process.env.BRIDGE_BROWSER_PATH) cfg.browserPath = process.env.BRIDGE_BROWSER_PATH;
   if (process.env.BRIDGE_EDGE_PATH) cfg.edgePath = process.env.BRIDGE_EDGE_PATH;
   if (process.env.BRIDGE_PORT) cfg.port = Number(process.env.BRIDGE_PORT);
   if (process.env.BRIDGE_HEADFUL === "1") cfg.headless = false;
@@ -536,7 +537,8 @@ function help() {
 
 Images land in: ${adapter.cfg.imagesDir}
 Login lives in: ${adapter.cfg.profileDir} (one Google sign-in, shared by every door)
-Config: config.json (edgePath, port, headless, timeouts)`);
+Config: config.json (browserPath/edgePath optional - empty follows the OS
+default browser, port, headless, timeouts). Env: BRIDGE_BROWSER_PATH.`);
 }
 
 process.on("SIGINT", () => shutdown());

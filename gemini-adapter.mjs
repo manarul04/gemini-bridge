@@ -1,17 +1,24 @@
-// gemini-adapter.mjs — drives gemini.google.com in one persistent Edge profile
-// and saves generated images. One Google login, reused by every door
-// (MCP server, HTTP API, CLI). Fragile parts (DOM selectors) are listed in one
-// place so a Google redesign only touches this file.
+// gemini-adapter.mjs — drives gemini.google.com in one persistent browser
+// profile (Chrome, Edge or Brave — follows the OS default browser unless
+// config.json/BRIDGE_BROWSER_PATH names one) and saves generated images.
+// One Google login, reused by every door (MCP server, HTTP API, CLI).
+// Fragile parts (DOM selectors) are listed in one place so a Google
+// redesign only touches this file.
 
 import { chromium } from "playwright-core";
 import fs from "node:fs";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 export const ROOT = path.dirname(fileURLToPath(import.meta.url));
 
 export const DEFAULT_CONFIG = {
-  edgePath: "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
+  // Optional override. Empty = follow the OS default browser, else a known
+  // Chromium install (Chrome > Edge > Brave). Key kept as edgePath for
+  // compatibility; browserPath also works.
+  edgePath: "",
+  browserPath: "",
   url: "https://gemini.google.com/app",
   headless: true,
   viewport: { width: 1366, height: 900 },
@@ -88,6 +95,119 @@ function extFromBytes(buf) {
   return "png";
 }
 
+// ---------------------------------------------------------------- browser
+//
+// playwright-core drives the Chromium engine, so only Chromium-based
+// browsers qualify; Firefox/WebKit would need their own binaries.
+// Order: explicit config/env > OS default browser > known install paths.
+
+const BROWSER_CANDIDATES = {
+  win32: [
+    "C:/Program Files/Google/Chrome/Application/chrome.exe",
+    "C:/Program Files (x86)/Google/Chrome/Application/chrome.exe",
+    process.env.LOCALAPPDATA + "/Google/Chrome/Application/chrome.exe",
+    "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
+    "C:/Program Files/Microsoft/Edge/Application/msedge.exe",
+    "C:/Program Files/BraveSoftware/Brave-Browser/Application/brave.exe",
+    "C:/Program Files (x86)/BraveSoftware/Brave-Browser/Application/brave.exe",
+  ],
+  darwin: [
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+    "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser",
+  ],
+};
+const LINUX_BROWSERS = [
+  "google-chrome",
+  "google-chrome-stable",
+  "microsoft-edge",
+  "microsoft-edge-stable",
+  "brave-browser",
+  "chromium-browser",
+  "chromium",
+];
+
+function isChromiumExe(p) {
+  return /(chrome|msedge|edge|brave|chromium|vivaldi|opera)(\.exe)?$/i.test(
+    path.basename(p)
+  );
+}
+
+function firstExisting(list) {
+  for (const p of list) if (p && fs.existsSync(p)) return p;
+  return "";
+}
+
+function regQuery(key, value) {
+  try {
+    const out = execFileSync("reg", ["query", key, "/v", value], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    const m = out.match(new RegExp(value + "\\s+REG_SZ\\s+(\\S.*)$", "m"));
+    return m ? m[1].trim() : "";
+  } catch {
+    return "";
+  }
+}
+
+// Windows: ask the shell which browser opens http links, then resolve its
+// ProgId to an executable.
+function windowsDefaultBrowser() {
+  const keys = [
+    "HKCU\\Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\http\\UserChoice",
+    "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.html\\UserChoice",
+  ];
+  for (const key of keys) {
+    const progId = regQuery(key, "ProgId");
+    if (!progId) continue;
+    try {
+      const out = execFileSync(
+        "reg",
+        ["query", "HKCR\\" + progId + "\\shell\\open\\command"],
+        { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }
+      );
+      const m = out.match(/REG_SZ\s+"?([^"]+?\.exe)"?/i);
+      if (m && fs.existsSync(m[1]) && isChromiumExe(m[1])) return m[1];
+    } catch {
+      /* ProgId without a known open command */
+    }
+    const p = progId.toLowerCase();
+    const mapped = p.includes("chrome")
+      ? firstExisting(BROWSER_CANDIDATES.win32.slice(0, 3))
+      : p.includes("edge")
+        ? firstExisting(BROWSER_CANDIDATES.win32.slice(3, 5))
+        : p.includes("brave")
+          ? firstExisting(BROWSER_CANDIDATES.win32.slice(5))
+          : "";
+    if (mapped) return mapped;
+  }
+  return "";
+}
+
+function detectBrowser() {
+  if (process.platform === "win32") {
+    const def = windowsDefaultBrowser();
+    if (def) return { path: def, source: "OS default browser" };
+    const known = firstExisting(BROWSER_CANDIDATES.win32);
+    if (known) return { path: known, source: "known install path" };
+    return null;
+  }
+  if (process.platform === "darwin") {
+    const known = firstExisting(BROWSER_CANDIDATES.darwin);
+    return known ? { path: known, source: "known install path" } : null;
+  }
+  for (const name of LINUX_BROWSERS) {
+    try {
+      const p = execFileSync("which", [name], { encoding: "utf8" }).trim();
+      if (p) return { path: p, source: "known install path" };
+    } catch {
+      /* not installed */
+    }
+  }
+  return null;
+}
+
 export class GeminiAdapter {
   constructor(config = {}) {
     this.cfg = { ...DEFAULT_CONFIG, ...config };
@@ -109,20 +229,34 @@ export class GeminiAdapter {
     );
   }
 
+  resolveBrowser() {
+    const explicit =
+      process.env.BRIDGE_BROWSER_PATH || this.cfg.browserPath || this.cfg.edgePath;
+    if (explicit) {
+      if (fs.existsSync(explicit)) return { path: explicit, source: "config" };
+      this.log(`configured browser not found: ${explicit} — detecting instead`);
+    }
+    const found = detectBrowser();
+    if (!found) {
+      throw new Error(
+        "No Chromium-based browser found (Chrome, Edge or Brave). " +
+          "Set edgePath/browserPath in config.json or BRIDGE_BROWSER_PATH."
+      );
+    }
+    this.log(`browser: ${found.path} (${found.source})`);
+    return found;
+  }
+
   async launch({ headful } = {}) {
     const wantHeadful = headful ?? !this.cfg.headless;
     fs.mkdirSync(this.cfg.profileDir, { recursive: true });
     fs.mkdirSync(this.cfg.imagesDir, { recursive: true });
     fs.mkdirSync(this.cfg.logsDir, { recursive: true });
-    if (!fs.existsSync(this.cfg.edgePath)) {
-      throw new Error(
-        `Edge not found at ${this.cfg.edgePath} (set edgePath in config.json)`
-      );
-    }
+    const browser = this.resolveBrowser();
     let context;
     try {
       context = await chromium.launchPersistentContext(this.cfg.profileDir, {
-        executablePath: this.cfg.edgePath,
+        executablePath: browser.path,
         headless: !wantHeadful,
         viewport: this.cfg.viewport,
         ignoreHTTPSErrors: true,
