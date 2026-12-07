@@ -239,6 +239,14 @@ function detectBrowser() {
   return null;
 }
 
+// "Gemini berkata" / "You said" are speaker labels, not reply content.
+export function stripSpeakerLabels(text) {
+  const re = /^(gemini\s+(berkata|said)|you\s+said|anda\s+berkata)\b[:\s]*/i;
+  let s = (text || "").trim();
+  while (re.test(s)) s = s.replace(re, "").trim();
+  return s;
+}
+
 export class GeminiAdapter {
   constructor(config = {}) {
     this.cfg = { ...DEFAULT_CONFIG, ...config };
@@ -479,40 +487,57 @@ export class GeminiAdapter {
   }
 
   async existingImageSrcs(page) {
-    return page.$$eval("img", (els) =>
-      els.map((e) => e.currentSrc || e.src || "").filter(Boolean)
-    );
+    // locator(...).evaluateAll pierces open shadow roots (generated-image cards).
+    return page
+      .locator("img")
+      .evaluateAll((els) =>
+        els.map((e) => e.currentSrc || e.src || "").filter(Boolean)
+      )
+      .catch(() => []);
   }
 
   async isGenerating(page) {
+    const stopSel = [
+      'button[aria-label*="Stop" i]',
+      'button[aria-label*="Hentikan" i]',
+      'button[aria-label*="Batal" i]',
+      '[aria-busy="true"]',
+    ].join(", ");
     return page
-      .evaluate(() => {
-        const stopSel = [
-          'button[aria-label*="Stop" i]',
-          'button[aria-label*="Hentikan" i]',
-          'button[aria-label*="Batal" i]',
-          '[aria-busy="true"]',
-        ].join(", ");
-        return Array.from(document.querySelectorAll(stopSel)).some(
-          (e) => e.getClientRects().length > 0 && e.offsetParent !== null
-        );
-      })
+      .locator(stopSel)
+      .evaluateAll((els) =>
+        els.some((e) => e.getClientRects().length > 0 && e.offsetParent !== null)
+      )
       .catch(() => false);
   }
 
-  async waitForImage(page, beforeSrcs, timeoutMs, { beforeText = "" } = {}) {
+  async waitForImage(
+    page,
+    beforeSrcs,
+    timeoutMs,
+    { beforeText = "", beforeGenCount } = {}
+  ) {
     const start = Date.now();
     const deadline = start + timeoutMs;
+    const baseGenCount =
+      beforeGenCount === undefined
+        ? await page.locator("generated-image").count().catch(() => 0)
+        : beforeGenCount;
+    const cleanBeforeText = stripSpeakerLabels(beforeText);
     let lastText = "";
     let stableTicks = 0;
     while (Date.now() < deadline) {
-      const imgs = await page.$$eval("img", (els) =>
-        els.map((e) => ({
-          src: e.currentSrc || e.src || "",
-          w: e.naturalWidth,
-          h: e.naturalHeight,
-        }))
-      );
+      const imgs = await page
+        .locator("img")
+        .evaluateAll((els) =>
+          els.map((e) => ({
+            src: e.currentSrc || e.src || "",
+            w: e.naturalWidth,
+            h: e.naturalHeight,
+            complete: Boolean(e.complete),
+          }))
+        )
+        .catch(() => []);
       const fresh = imgs.find(
         (i) =>
           i.src &&
@@ -526,14 +551,39 @@ export class GeminiAdapter {
       if (Date.now() - start >= 6000) {
         const busy = await this.isGenerating(page);
         if (!busy) {
-          const txt = await this.lastResponseText(page);
-          if (txt && txt !== beforeText) {
-            if (txt === lastText) stableTicks += 1;
-            else {
-              lastText = txt;
-              stableTicks = 1;
+          // A fresh image still decoding (or a generated-image card just appearing) means
+          // "Gemini berkata" is a speaker label, not a refusal.
+          const loadingImg = imgs.some(
+            (i) =>
+              i.src &&
+              !beforeSrcs.includes(i.src) &&
+              !/^data:image\/svg/i.test(i.src) &&
+              (!i.complete || i.w === 0)
+          );
+          const hasGenerated =
+            loadingImg ||
+            (await page.locator("generated-image").count().catch(() => 0)) >
+              baseGenCount ||
+            (await page
+              .evaluate(() => {
+                const nodes = document.querySelectorAll("model-response");
+                const last = nodes[nodes.length - 1];
+                return Boolean(last && last.querySelector("generated-image"));
+              })
+              .catch(() => false));
+          if (hasGenerated) {
+            stableTicks = 0;
+          } else {
+            const txt = await this.lastResponseText(page);
+            const cleanTxt = stripSpeakerLabels(txt);
+            if (cleanTxt && cleanTxt !== cleanBeforeText) {
+              if (cleanTxt === lastText) stableTicks += 1;
+              else {
+                lastText = cleanTxt;
+                stableTicks = 1;
+              }
+              if (stableTicks >= 5) return { failedText: txt };
             }
-            if (stableTicks >= 5) return { failedText: txt };
           }
         } else {
           stableTicks = 0;
@@ -884,8 +934,10 @@ export class GeminiAdapter {
   }
 
   async existingVideoSrcs(page) {
+    // locator(...).evaluateAll pierces open shadow roots (video cards).
     return page
-      .$$eval("video, video source", (els) =>
+      .locator("video")
+      .evaluateAll((els) =>
         els.map((e) => e.currentSrc || e.src || "").filter(Boolean)
       )
       .catch(() => []);
@@ -894,25 +946,40 @@ export class GeminiAdapter {
   async waitForVideo(page, beforeSrcs, timeoutMs, { beforeText = "" } = {}) {
     const start = Date.now();
     const deadline = start + timeoutMs;
+    const cleanBeforeText = stripSpeakerLabels(beforeText);
     let lastText = "";
     let stableTicks = 0;
 
     while (Date.now() < deadline) {
-      const vids = await this.existingVideoSrcs(page);
-      const fresh = vids.find((s) => !beforeSrcs.includes(s));
-      if (fresh) return { src: fresh };
+      const vids = await page
+        .locator("video")
+        .evaluateAll((els) =>
+          els.map((e) => ({
+            src: e.currentSrc || e.src || "",
+            readyState: e.readyState,
+          }))
+        )
+        .catch(() => []);
+      const fresh = vids.find((v) => v.src && !beforeSrcs.includes(v.src));
+      if (fresh && fresh.readyState >= 1) return { src: fresh.src };
 
       if (Date.now() - start >= 8000) {
         const busy = await this.isGenerating(page);
         if (!busy) {
-          const txt = await this.lastResponseText(page);
-          if (txt && txt !== beforeText) {
-            if (txt === lastText) stableTicks += 1;
-            else {
-              lastText = txt;
-              stableTicks = 1;
+          // A freshly attached video still loading means rendering, not a refusal.
+          if (fresh) {
+            stableTicks = 0;
+          } else {
+            const txt = await this.lastResponseText(page);
+            const cleanTxt = stripSpeakerLabels(txt);
+            if (cleanTxt && cleanTxt !== cleanBeforeText) {
+              if (cleanTxt === lastText) stableTicks += 1;
+              else {
+                lastText = cleanTxt;
+                stableTicks = 1;
+              }
+              if (stableTicks >= 6) return { failedText: txt };
             }
-            if (stableTicks >= 6) return { failedText: txt };
           }
         } else {
           stableTicks = 0;
@@ -970,9 +1037,14 @@ export class GeminiAdapter {
     const full = aspect ? `${prompt} (aspect ratio ${aspect})` : prompt;
     const before = await this.existingImageSrcs(page);
     const beforeText = await this.lastResponseText(page);
+    const beforeGenCount = await page
+      .locator("generated-image")
+      .count()
+      .catch(() => 0);
     await this.submitPrompt(page, input, full);
     const img = await this.waitForImage(page, before, this.cfg.genTimeoutMs, {
       beforeText,
+      beforeGenCount,
     });
     if (!img || img.failedText) {
       const txt = (img && img.failedText) || (await this.lastResponseText(page));

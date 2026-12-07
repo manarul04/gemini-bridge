@@ -131,19 +131,23 @@ async function runMediaJob(kind, body) {
     const msg = String((err && err.message) || err);
     if (/PROFILE_LOCKED/.test(msg) && !httpBound) {
       // Another bridge process owns the browser profile; delegate over HTTP.
+      let delegated = null;
       try {
         const res = await fetch(`http://127.0.0.1:${cfg.port}${endpoint}`, {
           method: "POST",
           headers: { "content-type": "application/json" },
           body: JSON.stringify(body),
         });
-        const delegated = await res.json();
-        if (delegated.ok) {
-          lastResult = delegated;
-          return delegated;
-        }
+        delegated = await res.json();
       } catch {
         /* no HTTP service answered; fall through with clearer message */
+      }
+      if (delegated && delegated.ok) {
+        lastResult = delegated;
+        return delegated;
+      }
+      if (delegated && delegated.ok === false && delegated.error) {
+        throw new Error(delegated.error);
       }
     }
     lastError = { message: msg, at: new Date().toISOString() };
@@ -174,14 +178,19 @@ async function runLogin() {
   } catch (err) {
     const msg = String((err && err.message) || err);
     if (/PROFILE_LOCKED/.test(msg) && !httpBound) {
+      let delegated = null;
       try {
         const res = await fetch(`http://127.0.0.1:${cfg.port}/login`, {
           method: "POST",
         });
-        return await res.json();
+        delegated = await res.json();
       } catch {
         /* no service answered */
       }
+      if (delegated && delegated.ok === false && delegated.error) {
+        throw new Error(delegated.error);
+      }
+      if (delegated) return delegated;
     }
     return { ok: false, error: msg, ms: Date.now() - t0 };
   } finally {
@@ -200,6 +209,7 @@ function health() {
           : "open-headless"
         : "closed",
     queue: queue.depth,
+    queueLength: queue.depth,
     current: queue.current,
     lastResult,
     lastError,
@@ -516,7 +526,14 @@ async function serviceAlive(timeoutMs = 900) {
       signal: ctrl.signal,
     });
     clearTimeout(t);
-    return res.ok;
+    if (!res.ok) return false;
+    try {
+      const data = await res.json();
+      // Require the bridge's own health shape, so a stranger on this port is not mistaken for us.
+      return Boolean(data && data.ok === true && typeof data.queueLength === "number");
+    } catch {
+      return false;
+    }
   } catch {
     return false;
   }
@@ -559,13 +576,19 @@ async function cmdMedia(kind, prompt, { aspect, out, images, model, keepSession 
     process.exit(2);
   }
   const endpoint = isVideo ? "/video" : "/generate";
+  // Resolve relative paths against the caller's CWD: an HTTP/MCP daemon may run elsewhere.
+  images = Array.isArray(images) ? images.map((p) => (p ? path.resolve(p) : p)) : images;
+  if (typeof out === "string" && /[\\/]/.test(out)) out = path.resolve(out);
   const post = async () => {
     const res = await fetch(`http://127.0.0.1:${cfg.port}${endpoint}`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ prompt, aspect, filename: out, images, model, keepSession }),
     });
-    const body = await res.json();
+    const body = await res.json().catch(() => ({
+      ok: false,
+      error: `non-JSON response from ${endpoint} (HTTP ${res.status})`,
+    }));
     if (body.ok) {
       console.log("Saved: " + body.path);
       return true;
@@ -582,7 +605,13 @@ async function cmdMedia(kind, prompt, { aspect, out, images, model, keepSession 
   } catch (err) {
     const msg = String((err && err.message) || err);
     if (/PROFILE_LOCKED/.test(msg)) {
-      if (!(await post())) {
+      let posted = false;
+      try {
+        posted = await post();
+      } catch {
+        /* HTTP delegation threw; fall through to the guidance below */
+      }
+      if (!posted) {
         console.error(
           "ERROR: profile locked by another bridge process (e.g. `mcp --no-http`) and no HTTP service answered."
         );
@@ -608,7 +637,10 @@ async function cmdLogin() {
     const res = await fetch(`http://127.0.0.1:${cfg.port}/login`, {
       method: "POST",
     });
-    const body = await res.json();
+    const body = await res.json().catch(() => ({
+      error: `non-JSON response from /login (HTTP ${res.status})`,
+    }));
+    if (body.error) console.error("ERROR: " + body.error);
     console.log(
       body.signed_in
         ? "Signed in. " + (body.note || "")
@@ -629,7 +661,11 @@ async function cmdLogin() {
 async function cmdStatus() {
   if (await serviceAlive()) {
     const res = await fetch(`http://127.0.0.1:${cfg.port}/health`);
-    console.log(JSON.stringify(await res.json(), null, 2));
+    const body = await res.json().catch(() => ({
+      ok: false,
+      error: `non-JSON response from /health (HTTP ${res.status})`,
+    }));
+    console.log(JSON.stringify(body, null, 2));
     return;
   }
   await adapter.launchWithRetry();
