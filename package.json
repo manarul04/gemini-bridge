@@ -15,6 +15,7 @@
     "login": "node bridge.mjs login",
     "status": "node bridge.mjs status",
     "doctor": "node bridge.mjs doctor",
+    "test": "node check.mjs",
     "install:cli": "node install.mjs",
     "uninstall:cli": "node install.mjs --uninstall",
     "setup": "node install.mjs"

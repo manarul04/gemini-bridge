@@ -247,6 +247,118 @@ export function stripSpeakerLabels(text) {
   return s;
 }
 
+// Magenta chroma-key prompt suffix so the generated PNG can be cut out locally.
+export function buildImagePrompt(prompt, { aspect, transparent } = {}) {
+  let full = String(prompt || "").trim();
+  if (transparent && !/#ff00ff|magenta/i.test(full)) {
+    full +=
+      ", isolated on a solid flat pure magenta (#FF00FF) chroma-key background, uniform unlit #FF00FF backdrop, no gradients, no drop shadows on background, no checkerboard, crisp clean subject edges";
+  }
+  if (aspect) full += ` (aspect ratio ${aspect})`;
+  return full;
+}
+
+// Removes a magenta backdrop in-place from RGBA pixels. Runs in Node only; the
+// page is used purely for decode/encode (no eval under the site's CSP).
+export function chromaKeyMagentaRgba(data, width, height) {
+  const w = width | 0;
+  const h = height | 0;
+  const removed = new Uint8Array(w * h);
+  const isMagenta = (i) => {
+    const o = i * 4;
+    if (data[o + 3] <= 0) return false;
+    const r = data[o];
+    const g = data[o + 1];
+    const b = data[o + 2];
+    const chroma = Math.min(r, b) - g;
+    return chroma >= 36 && Math.abs(r - b) <= Math.max(55, chroma * 0.75);
+  };
+
+  // Border-seeded BFS: only background connected to the frame is removed.
+  const queue = new Int32Array(w * h);
+  let head = 0;
+  let tail = 0;
+  const seed = (x, y) => {
+    if (x < 0 || y < 0 || x >= w || y >= h) return;
+    const i = y * w + x;
+    if (removed[i] || !isMagenta(i)) return;
+    removed[i] = 1;
+    queue[tail++] = i;
+  };
+  for (let x = 0; x < w; x++) {
+    seed(x, 0);
+    seed(x, h - 1);
+  }
+  for (let y = 0; y < h; y++) {
+    seed(0, y);
+    seed(w - 1, y);
+  }
+  while (head < tail) {
+    const i = queue[head++];
+    const x = i % w;
+    const y = (i - x) / w;
+    seed(x - 1, y);
+    seed(x + 1, y);
+    seed(x, y - 1);
+    seed(x, y + 1);
+  }
+
+  // Enclosed pure-magenta holes (surrounded by the subject).
+  for (let i = 0; i < w * h; i++) {
+    if (removed[i]) continue;
+    const o = i * 4;
+    if (data[o + 3] <= 0) continue;
+    const chroma = Math.min(data[o], data[o + 2]) - data[o + 1];
+    if (chroma >= 110 && Math.abs(data[o] - data[o + 2]) <= 45) removed[i] = 1;
+  }
+
+  // Zero the removed pixels, then despill magenta fringes on survivors.
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = y * w + x;
+      const o = i * 4;
+      if (removed[i]) {
+        data[o] = 0;
+        data[o + 1] = 0;
+        data[o + 2] = 0;
+        data[o + 3] = 0;
+        continue;
+      }
+      const a0 = data[o + 3];
+      if (a0 <= 0) continue;
+      let near = false;
+      let near1 = false;
+      for (let dy = -2; dy <= 2; dy++) {
+        const ny = y + dy;
+        if (ny < 0 || ny >= h) continue;
+        for (let dx = -2; dx <= 2; dx++) {
+          if (dx === 0 && dy === 0) continue;
+          const nx = x + dx;
+          if (nx < 0 || nx >= w) continue;
+          if (!removed[ny * w + nx]) continue;
+          near = true;
+          if (dx >= -1 && dx <= 1 && dy >= -1 && dy <= 1) near1 = true;
+        }
+      }
+      if (!near) continue;
+      const r = data[o];
+      const b = data[o + 2];
+      const chroma = Math.min(r, b) - data[o + 1];
+      // High threshold keeps muted subject purples ([90,60,110] -> chroma 30)
+      // intact; only a real magenta fringe ([180,50,180] -> chroma 130) spills.
+      if (chroma > 35 && Math.abs(r - b) <= Math.max(45, chroma * 0.65)) {
+        const sub = Math.round(chroma * 0.9);
+        data[o] = Math.max(0, r - sub);
+        data[o + 2] = Math.max(0, b - sub);
+      }
+      if (near1 && chroma > 40 && r + b > data[o + 1] * 2.4) {
+        data[o + 3] = Math.round(a0 * Math.max(0, 1 - (chroma - 40) / 90));
+      }
+    }
+  }
+  return data;
+}
+
 export class GeminiAdapter {
   constructor(config = {}) {
     this.cfg = { ...DEFAULT_CONFIG, ...config };
@@ -618,7 +730,69 @@ export class GeminiAdapter {
       .catch(() => "");
   }
 
-  async saveImage(page, src, { filename, outDir } = {}) {
+  // Runs the chroma-key on a buffer in three steps: decode in page, process in
+  // Node, repaint in page. No eval inside the page (gemini.google.com CSP
+  // blocks it), and chromaKeyMagentaRgba stays a single source of truth.
+  async clearMagentaBuffer(page, buf) {
+    const b64 = buf.toString("base64");
+    const ext = extFromBytes(buf);
+    const mime = `image/${ext === "jpg" ? "jpeg" : ext}`;
+    // Step A: decode via <canvas> and hand back the raw RGBA bytes as base64.
+    const raw = await page.evaluate(
+      async ({ b64, mime }) => {
+        const img = new Image();
+        await new Promise((resolve, reject) => {
+          img.onload = resolve;
+          img.onerror = () => reject(new Error("image decode failed"));
+          img.src = `data:${mime};base64,${b64}`;
+        });
+        const w = img.naturalWidth;
+        const h = img.naturalHeight;
+        const canvas = document.createElement("canvas");
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext("2d");
+        ctx.drawImage(img, 0, 0);
+        const data = ctx.getImageData(0, 0, w, h).data;
+        let bin = "";
+        const chunk = 0x8000;
+        for (let i = 0; i < data.length; i += chunk) {
+          bin += String.fromCharCode.apply(null, data.subarray(i, i + chunk));
+        }
+        return { w, h, rgbaB64: btoa(bin) };
+      },
+      { b64, mime }
+    );
+    // Step B: run the chroma-key here in Node, then re-encode. Buffer is
+    // stack-safe at any length, so no manual chunking is needed.
+    const { w, h } = raw;
+    const rgba = new Uint8ClampedArray(Buffer.from(raw.rgbaB64, "base64"));
+    chromaKeyMagentaRgba(rgba, w, h);
+    const rgbaB64 = Buffer.from(
+      rgba.buffer,
+      rgba.byteOffset,
+      rgba.byteLength
+    ).toString("base64");
+    // Step C: paint the processed pixels back and export a PNG.
+    const out = await page.evaluate(
+      async ({ w, h, rgbaB64 }) => {
+        const bin = atob(rgbaB64);
+        const arr = new Uint8ClampedArray(bin.length);
+        for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+        const canvas = document.createElement("canvas");
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext("2d");
+        ctx.putImageData(new ImageData(arr, w, h), 0, 0);
+        const url = canvas.toDataURL("image/png");
+        return url.slice(url.indexOf(",") + 1);
+      },
+      { w, h, rgbaB64 }
+    );
+    return Buffer.from(out, "base64");
+  }
+
+  async saveImage(page, src, { filename, outDir, transparent } = {}) {
     this.log("image src:", String(src).slice(0, 140));
     let buf = null;
     try {
@@ -669,6 +843,11 @@ export class GeminiAdapter {
       throw new Error(
         `EMPTY_IMAGE: could not read bytes for ${String(src).slice(0, 80)}.`
       );
+    if (transparent) {
+      buf = await this.clearMagentaBuffer(page, buf);
+      // PNG bytes must never land under a .jpg/.jpeg/.webp name.
+      if (filename) filename = filename.replace(/\.(jpe?g|webp)$/i, ".png");
+    }
     const dir = outDir || this.cfg.imagesDir;
     const out = this.resolveOutputPath(
       dir,
@@ -1030,11 +1209,11 @@ export class GeminiAdapter {
   }
 
   // The core: open Gemini, type the prompt, wait for the image, save it.
-  async generate(prompt, { aspect, filename, outDir, images, model, keepSession } = {}) {
+  async generate(prompt, { aspect, filename, outDir, images, model, keepSession, transparent } = {}) {
     this._lastPrompt = prompt;
     const page = await this.ensurePage();
     const input = await this.preparePromptPage(page, { model, keepSession, images });
-    const full = aspect ? `${prompt} (aspect ratio ${aspect})` : prompt;
+    const full = buildImagePrompt(prompt, { aspect, transparent });
     const before = await this.existingImageSrcs(page);
     const beforeText = await this.lastResponseText(page);
     const beforeGenCount = await page
@@ -1053,9 +1232,45 @@ export class GeminiAdapter {
         `NO_IMAGE: no generated image appeared in time. Last response said: ${txt || "(nothing)"}`
       );
     }
-    const out = await this.saveImage(page, img.src, { filename, outDir });
+    const out = await this.saveImage(page, img.src, { filename, outDir, transparent });
     this.log("saved", out);
     return out;
+  }
+
+  // Strips a magenta backdrop from an existing PNG/JPEG/WebP on disk.
+  async clearBackground(inputPath, { filename, outDir } = {}) {
+    const resolved = path.resolve(inputPath);
+    if (!fs.existsSync(resolved)) throw new Error(`FILE_NOT_FOUND: ${resolved}`);
+    if (!fs.statSync(resolved).isFile()) throw new Error(`NOT_A_FILE: ${resolved}`);
+    const buf = fs.readFileSync(resolved);
+    let out;
+    if (this.page && !this.page.isClosed()) {
+      out = await this.clearMagentaBuffer(this.page, buf);
+    } else {
+      // Ephemeral browser without profileDir: never contends for PROFILE_LOCKED.
+      const browser = await chromium.launch({
+        executablePath: this.resolveBrowser().path,
+        headless: true,
+      });
+      try {
+        const page = await browser.newPage();
+        out = await this.clearMagentaBuffer(page, buf);
+      } finally {
+        await browser.close().catch(() => {});
+      }
+    }
+    let outName = filename;
+    if (outName) {
+      outName = outName.replace(/\.(jpe?g|webp|gif|bmp|tiff?)$/i, ".png");
+      if (!path.extname(outName)) outName += ".png";
+    }
+    const outPath = this.resolveOutputPath(
+      outDir || path.dirname(resolved),
+      outName,
+      `${path.basename(resolved, path.extname(resolved))}_transparent.png`
+    );
+    fs.writeFileSync(outPath, out);
+    return outPath;
   }
 
   // Generate a video (Veo) via Gemini web chat and save the .mp4.

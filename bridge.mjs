@@ -28,7 +28,7 @@ function loadConfig() {
   const cfg = { ...DEFAULT_CONFIG, ...file };
   if (process.env.BRIDGE_BROWSER_PATH) cfg.browserPath = process.env.BRIDGE_BROWSER_PATH;
   if (process.env.BRIDGE_EDGE_PATH) cfg.edgePath = process.env.BRIDGE_EDGE_PATH;
-  if (process.env.BRIDGE_PORT) cfg.port = Number(process.env.BRIDGE_PORT);
+  cfg.port = Number(process.env.BRIDGE_PORT || cfg.port || 8787);
   if (process.env.BRIDGE_HEADFUL === "1") cfg.headless = false;
   return cfg;
 }
@@ -121,6 +121,7 @@ async function runMediaJob(kind, body) {
       images: body.images,
       model: body.model,
       keepSession: Boolean(body.keepSession),
+      transparent: Boolean(body.transparent),
     };
     const file = isVideo
       ? await adapter.generateVideo(body.prompt, opts)
@@ -259,6 +260,11 @@ const MCP_TOOLS = [
           description:
             "Keep the current Temporary Chat open instead of starting a new one, useful for chained edits.",
         },
+        transparent: {
+          type: "boolean",
+          description:
+            "Generate on a solid #FF00FF magenta background and locally clear it to a transparent RGBA PNG.",
+        },
       },
       required: ["prompt"],
       additionalProperties: false,
@@ -303,6 +309,26 @@ const MCP_TOOLS = [
     },
   },
   {
+    name: "clear_background",
+    description:
+      "Locally remove a solid #FF00FF magenta background from an existing image and save a transparent RGBA PNG.",
+    inputSchema: {
+      type: "object",
+      additionalProperties: false,
+      properties: {
+        input: {
+          type: "string",
+          description: "Path to the source image with a #FF00FF magenta background.",
+        },
+        filename: {
+          type: "string",
+          description: "Optional output .png path or filename.",
+        },
+      },
+      required: ["input"],
+    },
+  },
+  {
     name: "login",
     description:
       "Open a browser window so the user signs in to Google/Gemini once. Waits until signed in (default 10 minutes). Call this when generate_image reports NEED_LOGIN.",
@@ -330,6 +356,23 @@ async function callTool(name, args = {}) {
           isError: false,
         }
       : { text: `ERROR: ${res.error}`, isError: true };
+  }
+  if (name === "clear_background") {
+    if (typeof args.input !== "string" || !args.input.trim()) {
+      return { text: "ERROR: input is required.", isError: true };
+    }
+    if (args.filename !== undefined && typeof args.filename !== "string") {
+      return { text: "ERROR: filename must be a string.", isError: true };
+    }
+    try {
+      const text = await queue.add(async () => {
+        const out = await adapter.clearBackground(args.input, { filename: args.filename });
+        return `Saved: ${out}`;
+      }, "clear_background");
+      return { text, isError: false };
+    } catch (err) {
+      return { text: `ERROR: ${String((err && err.message) || err)}`, isError: true };
+    }
   }
   if (name === "login") {
     const res = await queue.add(runLogin, "login");
@@ -428,29 +471,63 @@ function startMcpStdio() {
 function readJson(req) {
   return new Promise((resolve, reject) => {
     let data = "";
-    req.on("data", (c) => (data += c));
+    let done = false;
+    const fail = (err) => {
+      if (done) return;
+      done = true;
+      reject(err);
+    };
+    req.on("data", (c) => {
+      if (done) return;
+      data += c;
+      if (data.length > 1048576) {
+        req.destroy();
+        fail(new Error("Body too large"));
+      }
+    });
     req.on("end", () => {
+      if (done) return;
+      done = true;
       try {
         resolve(data ? JSON.parse(data) : {});
       } catch (err) {
         reject(err);
       }
     });
-    req.on("error", reject);
+    req.on("error", fail);
+    req.on("aborted", () => fail(new Error("Request aborted")));
+    req.on("close", () => fail(new Error("Request closed before end")));
   });
 }
 
 function startHttp(port) {
   const server = http.createServer(async (req, res) => {
+    const origin = req.headers.origin;
+    const originAllowed = !origin || /^https?:\/\/(127\.0\.0\.1|localhost)(:\d+)?$/i.test(origin);
     const send = (code, obj) => {
-      res.writeHead(code, {
-        "content-type": "application/json; charset=utf-8",
-        "access-control-allow-origin": "*",
-      });
+      if (res.destroyed || res.writableEnded) return;
+      const headers = { "content-type": "application/json; charset=utf-8" };
+      if (origin && originAllowed) {
+        headers["access-control-allow-origin"] = origin;
+        headers["access-control-allow-methods"] = "GET, POST, OPTIONS";
+        headers["access-control-allow-headers"] = "content-type";
+        headers["vary"] = "Origin";
+      }
+      res.writeHead(code, headers);
       res.end(JSON.stringify(obj));
     };
     try {
+      if (!originAllowed) {
+        return send(403, { ok: false, error: "Forbidden cross-origin request" });
+      }
       if (req.method === "OPTIONS") return send(204, {});
+      if (
+        req.method === "POST" &&
+        origin &&
+        !String(req.headers["content-type"] || "").toLowerCase().includes("application/json")
+      ) {
+        return send(415, { ok: false, error: "Content-Type application/json required" });
+      }
       const u = new URL(req.url, `http://127.0.0.1:${port}`);
       if (req.method === "GET" && u.pathname === "/health") {
         return send(200, health());
@@ -461,8 +538,9 @@ function startHttp(port) {
           endpoints: [
             "GET /health",
             "GET /probe",
-            "POST /generate {prompt, aspect?, filename?, images?, model?, keepSession?}",
+            "POST /generate {prompt, aspect?, filename?, images?, model?, keepSession?, transparent?}",
             "POST /video {prompt, aspect?, filename?, images?, model?, keepSession?}",
+            "POST /clear-bg {input, filename?}",
             "POST /login",
           ],
         });
@@ -491,6 +569,23 @@ function startHttp(port) {
           `${kind}: ${String(body.prompt).slice(0, 60)}`
         );
         return send(result.ok ? 200 : 500, result);
+      }
+      if (req.method === "POST" && u.pathname === "/clear-bg") {
+        const body = await readJson(req);
+        if (typeof body.input !== "string" || !body.input.trim()) {
+          return send(400, { ok: false, error: "input required" });
+        }
+        if (body.filename !== undefined && typeof body.filename !== "string") {
+          return send(400, { ok: false, error: "filename must be a string" });
+        }
+        const result = await queue.add(
+          async () => ({
+            ok: true,
+            path: await adapter.clearBackground(body.input, { filename: body.filename }),
+          }),
+          "clear_background"
+        );
+        return send(200, result);
       }
       if (req.method === "POST" && u.pathname === "/login") {
         const result = await queue.add(runLogin, "login");
@@ -548,6 +643,7 @@ function parseFlags(rest) {
       const key = a.slice(2);
       if (key === "no-http") flags.noHttp = true;
       else if (key === "keep-session") flags.keepSession = true;
+      else if (key === "transparent") flags.transparent = true;
       else if (key === "ref" || key === "image" || key === "images") {
         if (i + 1 < rest.length && !rest[i + 1].startsWith("--")) {
           flags.ref.push(
@@ -567,11 +663,11 @@ function parseFlags(rest) {
   return { flags, positional };
 }
 
-async function cmdMedia(kind, prompt, { aspect, out, images, model, keepSession }) {
+async function cmdMedia(kind, prompt, { aspect, out, images, model, keepSession, transparent }) {
   const isVideo = kind === "video";
   if (!prompt) {
     console.error(
-      `usage: node bridge.mjs ${isVideo ? "video" : "gen"} "prompt" [--aspect 16:9] [--out name.${isVideo ? "mp4" : "png"}] [--ref path.png] [--model Hydrogen] [--keep-session]`
+      `usage: node bridge.mjs ${isVideo ? "video" : "gen"} "prompt" [--aspect 16:9] [--out name.${isVideo ? "mp4" : "png"}] [--ref path.png] [--model Hydrogen] [--keep-session]${isVideo ? "" : " [--transparent]"}`
     );
     process.exit(2);
   }
@@ -579,11 +675,13 @@ async function cmdMedia(kind, prompt, { aspect, out, images, model, keepSession 
   // Resolve relative paths against the caller's CWD: an HTTP/MCP daemon may run elsewhere.
   images = Array.isArray(images) ? images.map((p) => (p ? path.resolve(p) : p)) : images;
   if (typeof out === "string" && /[\\/]/.test(out)) out = path.resolve(out);
+  const payload = { prompt, aspect, filename: out, images, model, keepSession };
+  if (!isVideo) payload.transparent = Boolean(transparent);
   const post = async () => {
     const res = await fetch(`http://127.0.0.1:${cfg.port}${endpoint}`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ prompt, aspect, filename: out, images, model, keepSession }),
+      body: JSON.stringify(payload),
     });
     const body = await res.json().catch(() => ({
       ok: false,
@@ -623,6 +721,7 @@ async function cmdMedia(kind, prompt, { aspect, out, images, model, keepSession 
   }
   try {
     const opts = { aspect, filename: out, images, model, keepSession };
+    if (!isVideo) opts.transparent = Boolean(transparent);
     const file = isVideo
       ? await adapter.generateVideo(prompt, opts)
       : await adapter.generate(prompt, opts);
@@ -630,6 +729,14 @@ async function cmdMedia(kind, prompt, { aspect, out, images, model, keepSession 
   } finally {
     await adapter.close();
   }
+}
+
+async function cmdClearBg(inputPath, { out } = {}) {
+  if (!inputPath) {
+    throw new Error("Usage: bridge.mjs clear-bg <image-path> [--out <output.png>]");
+  }
+  const saved = await adapter.clearBackground(inputPath, { filename: out });
+  console.log("Saved: " + saved);
 }
 
 async function cmdLogin() {
@@ -731,8 +838,9 @@ async function cmdDoctor() {
 function help() {
   console.log(`gemini-bridge — the Gemini chat account makes images & videos, opened to everyone.
 
-  node bridge.mjs gen "prompt" [--aspect 16:9] [--out name.png] [--ref img.png] [--model Hydrogen] [--keep-session]
+  node bridge.mjs gen "prompt" [--aspect 16:9] [--out name.png] [--ref img.png] [--model Hydrogen] [--keep-session] [--transparent]
   node bridge.mjs video "prompt" [--aspect 16:9] [--out name.mp4] [--ref img.png] [--model Hydrogen] [--keep-session]
+  node bridge.mjs clear-bg <file> [--out path]                     clear a #FF00FF background to transparent PNG
   node bridge.mjs login                                           sign in to Google once
   node bridge.mjs status                                          bridge state
   node bridge.mjs doctor                                          check browser, profile & CLI installs
@@ -763,6 +871,7 @@ try {
       images: flags.ref,
       model: flags.model,
       keepSession: flags.keepSession,
+      transparent: flags.transparent,
     });
   } else if (cmd === "video") {
     await cmdMedia("video", positional[0], {
@@ -774,6 +883,8 @@ try {
     });
   } else if (cmd === "login") {
     await cmdLogin();
+  } else if (cmd === "clear-bg") {
+    await cmdClearBg(positional[0], flags);
   } else if (cmd === "status") {
     await cmdStatus();
   } else if (cmd === "doctor") {

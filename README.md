@@ -47,8 +47,9 @@ Di OpenBot (Pengaturan MCP / via agent dengan `openbot.save_mcp_server`), daftar
 - **Enabled:** `true`
 
 Tool MCP yang otomatis tersedia:
-- `generate_image` (`prompt`, opsional `aspect`, `filename` termasuk path absolut/relatif, `images` untuk referensi edit, `model`, `keepSession`)
+- `generate_image` (`prompt`, opsional `aspect`, `filename` termasuk path absolut/relatif, `images` untuk referensi edit, `model`, `keepSession`, `transparent` untuk PNG transparan)
 - `generate_video` (`prompt`, opsional `aspect`, `filename`, `images` untuk *image-to-video*, `model`, `keepSession`)
+- `clear_background` (`input`, opsional `filename` untuk membersihkan background magenta `#FF00FF` secara lokal menjadi PNG transparan)
 - `status` (cek antrean, status browser, jumlah gambar & video)
 - `login` (buka jendela login Google jika sesi kedaluwarsa / `NEED_LOGIN`)
 
@@ -67,11 +68,12 @@ description: Buat gambar lewat gemini-bridge lokal memakai tool MCP generate_ima
 
 Folder bridge: `<PATH_KE_FOLDER>/gemini-bridge`
 
-1. Utamakan tool MCP `generate_image` (`prompt`, `aspect?`, `filename?`).
-2. Alternatif terminal: `node bridge.mjs gen "prompt" [--aspect 16:9] [--out nama.png]`.
-3. Alternatif HTTP: `POST http://127.0.0.1:8787/generate` `{prompt, aspect?, filename?}`.
-4. Jika `NEED_LOGIN`, panggil `login` sekali lalu ulangi. Jika `NO_IMAGE`/`NO_INPUT`, cek `logs/fail-*.png` dan perbaiki selector di `gemini-adapter.mjs`.
-5. Lampirkan file gambar hasil `Saved: <path>` ke chat.
+1. Utamakan tool MCP `generate_image` (`prompt`, `aspect?`, `filename?`, `transparent?`).
+2. Alternatif terminal: `node bridge.mjs gen "prompt" [--aspect 16:9] [--out nama.png] [--transparent]`.
+3. Alternatif HTTP: `POST http://127.0.0.1:8787/generate` `{prompt, aspect?, filename?, transparent?}`.
+4. Gambar transparan (ikon/stiker/sprite): pakai `--transparent` / `transparent: true`, atau prompt latar `#FF00FF` solid lalu `node bridge.mjs clear-bg "<path_gambar>" [--out "<path_output>"]`.
+5. Jika `NEED_LOGIN`, panggil `login` sekali lalu ulangi. Jika `NO_IMAGE`/`NO_INPUT`, cek `logs/fail-*.png` dan perbaiki selector di `gemini-adapter.mjs`.
+6. Lampirkan file gambar hasil `Saved: <path>` ke chat.
 ```
 
 ---
@@ -87,7 +89,8 @@ Daftar perintah lengkap:
 
 | Perintah | Fungsi |
 | --- | --- |
-| `node bridge.mjs gen "prompt" [--aspect 16:9] [--out nama.png] [--ref img.png] [--model Hydrogen] [--keep-session]` | Buat/edit satu gambar dari terminal |
+| `node bridge.mjs gen "prompt" [--aspect 16:9] [--out nama.png] [--ref img.png] [--model Hydrogen] [--keep-session] [--transparent]` | Buat/edit satu gambar dari terminal (`--transparent` pakai latar `#FF00FF` lalu hapus otomatis) |
+| `node bridge.mjs clear-bg <file> [--out <output>]` | Hapus background magenta (`#FF00FF`) menjadi PNG transparan secara lokal |
 | `node bridge.mjs video "prompt" [--aspect 16:9] [--out nama.mp4] [--ref img.png] [--model Hydrogen]` | Buat satu video (Veo) dari terminal |
 | `node bridge.mjs login` | Buka jendela browser untuk login Google sekali |
 | `node bridge.mjs status` | Cek status bridge & browser |
@@ -137,9 +140,10 @@ Jika ingin konfigurasi manual di `opencode.json`:
 ### C. HTTP API (saat `serve` atau `mcp` aktif)
 - `GET /health` — status antrean, browser, dan gambar terakhir.
 - `GET /probe` — status login halaman Gemini (`in` / `signin` / `unknown`) + alasannya.
-- `POST /generate` `{ "prompt": "...", "aspect": "16:9", "filename": "...", "images": [...], "model": "...", "keepSession": false }` — balasan `{ "ok": true, "path": "..." }`.
+- `POST /generate` `{ "prompt": "...", "aspect": "16:9", "filename": "...", "images": [...], "model": "...", "keepSession": false, "transparent": false }` — balasan `{ "ok": true, "path": "..." }`. Set `transparent: true` untuk PNG transparan (latar `#FF00FF` + `clear-bg` otomatis).
 - `POST /video` `{ "prompt": "...", "aspect": "16:9", "filename": "...", "images": [...], "model": "...", "keepSession": false }` — balasan `{ "ok": true, "path": "..." }`.
 - `POST /login` — buka jendela login Google.
+- `POST /clear-bg` `{ "input": "...", "filename": "..." }` — hapus background magenta (`#FF00FF`) pada gambar yang sudah ada menjadi PNG transparan; balasan `{ "ok": true, "path": "..." }`.
 
 ---
 
@@ -164,6 +168,7 @@ Override lewat environment variable: `BRIDGE_BROWSER_PATH`, `BRIDGE_PORT`, `BRID
 
 ## 5. Diagnosis & Batasan
 
+- **Self-check:** `npm test` (alias `node check.mjs`) — assert-based check untuk logika ekstraksi DOM dan chroma-key magenta.
 - **Gambar hasil:** `images/` (format `<waktu>_<slug>.png|jpg|webp`).
 - **Screenshot error:** `logs/fail-*.png` (otomatis disimpan saat gagal menemukan input/gambar).
 - **Perubahan DOM Google:** jika Google mengubah tampilan, selector hanya perlu disesuaikan di `gemini-adapter.mjs`.

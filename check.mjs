@@ -1,7 +1,12 @@
 ﻿// Zero-framework runnable check for the fragile extraction logic.
 // Run: node check.mjs
 import assert from "node:assert/strict";
-import { stripSpeakerLabels, GeminiAdapter } from "./gemini-adapter.mjs";
+import {
+  stripSpeakerLabels,
+  buildImagePrompt,
+  chromaKeyMagentaRgba,
+  GeminiAdapter,
+} from "./gemini-adapter.mjs";
 
 const adapter = new GeminiAdapter({});
 const tests = [];
@@ -196,6 +201,63 @@ test("waitForVideo waits on fresh readyState<1, returns once ready", async () =>
     assert.equal(calls, 12); // waited past the 8s fail-fast window
     assert.equal(r && r.src, src);
   });
+});
+
+// ---------------------------------------------------------------- 6. transparent
+test("buildImagePrompt appends #FF00FF clause once when transparent", () => {
+  const p = buildImagePrompt("knight icon", { aspect: "1:1", transparent: true });
+  assert.match(p, /#FF00FF/);
+  assert.match(p, /\(aspect ratio 1:1\)$/);
+
+  const already = buildImagePrompt("knight icon on solid magenta background", {
+    transparent: true,
+  });
+  assert.equal(already, "knight icon on solid magenta background");
+});
+
+test("chromaKeyMagentaRgba clears border + enclosed magenta, preserves foreground", () => {
+  const w = 9;
+  const h = 9;
+  const data = new Uint8ClampedArray(w * h * 4);
+  const setPx = (x, y, r, g, b, a = 255) => {
+    const i = (y * w + x) * 4;
+    data[i] = r;
+    data[i + 1] = g;
+    data[i + 2] = b;
+    data[i + 3] = a;
+  };
+  const getPx = (x, y) => {
+    const i = (y * w + x) * 4;
+    return [data[i], data[i + 1], data[i + 2], data[i + 3]];
+  };
+
+  // Fill with pure #FF00FF background
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) setPx(x, y, 255, 0, 255);
+  }
+  // 5x5 subject frame at (2..6, 2..6) with distinct non-magenta colors + enclosed hole at (4,4)
+  for (let y = 2; y <= 6; y++) {
+    for (let x = 2; x <= 6; x++) {
+      if (x === 4 && y === 4) continue; // enclosed pure-magenta hole
+      if (x === 2) setPx(x, y, 255, 0, 0); // pure red
+      else if (x === 6) setPx(x, y, 0, 0, 255); // pure blue
+      else if (y === 2) setPx(x, y, 0, 200, 0); // green
+      else setPx(x, y, 90, 60, 110); // muted purple interior
+    }
+  }
+  // Anti-aliased magenta-blended edge pixel adjacent to border at (1, 3) -> soft edge
+  setPx(1, 3, 180, 50, 180);
+
+  chromaKeyMagentaRgba(data, w, h);
+
+  assert.deepEqual(getPx(0, 0), [0, 0, 0, 0]);
+  assert.deepEqual(getPx(4, 4), [0, 0, 0, 0]);
+  assert.deepEqual(getPx(2, 3), [255, 0, 0, 255]);
+  assert.deepEqual(getPx(6, 3), [0, 0, 255, 255]);
+  assert.deepEqual(getPx(3, 2), [0, 200, 0, 255]);
+  assert.deepEqual(getPx(3, 3), [90, 60, 110, 255]);
+  const edge = getPx(1, 3);
+  assert.ok(edge[3] === 0 || edge[3] < 255, `expected edge alpha < 255, got ${edge[3]}`);
 });
 
 // ---------------------------------------------------------------- runner
